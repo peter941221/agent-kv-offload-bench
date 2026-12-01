@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import httpx
+import pytest
 
 from agent_kv_bench.cli import metrics, stream_request, token_sequence
 
@@ -25,13 +26,15 @@ def test_unique_deterministic_contexts():
 def test_stream_timing_and_usage():
     async def exercise():
         body = '\n'.join([
-            'data: {"choices":[{"text":"hello","finish_reason":null}]}',
-            'data: {"choices":[{"text":" world","finish_reason":"length"}]}',
+            'data: {"choices":[{"text":"hello","token_ids":[12],"finish_reason":null}]}',
+            'data: {"choices":[{"text":" world","token_ids":[34],"finish_reason":"length"}]}',
             'data: {"choices":[],"usage":{"completion_tokens":2}}',
             'data: [DONE]', '',
         ])
         async def handler(request):
-            assert json.loads(request.content)["prompt"] == [1, 2]
+            payload = json.loads(request.content)
+            assert payload["prompt"] == [1, 2]
+            assert payload["return_token_ids"] is True
             return httpx.Response(200, text=body)
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             args = SimpleNamespace(model="m", output_tokens=2, base_url="http://test")
@@ -40,6 +43,45 @@ def test_stream_timing_and_usage():
         assert len(result["chunk_arrival_seconds"]) == 2
         assert result["usage"]["completion_tokens"] == 2
         assert result["finish_reason"] == "length"
+        assert result["output_token_ids"] == [12, 34]
+        assert result["one_token_per_event"] is True
+        assert len(result["token_inter_arrival_seconds"]) == 1
+    asyncio.run(exercise())
+
+
+def test_grouped_tokens_do_not_invent_token_intervals():
+    async def exercise():
+        body = '\n'.join([
+            'data: {"choices":[{"text":"","token_ids":[1,2],"finish_reason":"length"}]}',
+            'data: {"choices":[],"usage":{"completion_tokens":2}}',
+            'data: [DONE]', '',
+        ])
+        async def handler(request):
+            return httpx.Response(200, text=body)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            args = SimpleNamespace(model="m", output_tokens=2, base_url="http://test")
+            result = await stream_request(client, args, [1, 2])
+        assert result["output_token_ids"] == [1, 2]
+        assert result["one_token_per_event"] is False
+        assert result["token_inter_arrival_seconds"] is None
+        assert result["first_text_seconds"] is None
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("ids, reported", [([], 1), ([7], 2)])
+def test_rejects_missing_or_incomplete_token_ids(ids, reported):
+    async def exercise():
+        events = [
+            {"choices": [{"text": "x", "token_ids": ids, "finish_reason": "length"}]},
+            {"choices": [], "usage": {"completion_tokens": reported}},
+        ]
+        body = '\n'.join([*("data: " + json.dumps(event) for event in events), 'data: [DONE]', ''])
+        async def handler(request):
+            return httpx.Response(200, text=body)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            args = SimpleNamespace(model="m", output_tokens=2, base_url="http://test")
+            with pytest.raises(RuntimeError):
+                await stream_request(client, args, [1])
     asyncio.run(exercise())
 
 

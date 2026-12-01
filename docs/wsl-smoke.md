@@ -43,4 +43,4 @@ docker logs agent-kv-bench-arm-a 2>&1 | Out-File -Encoding utf8 results/arm-a-sm
 docker stop agent-kv-bench-arm-a
 ```
 
-The server is temporary; the Docker volume and image remain for later runs. The client records nonempty SSE chunk arrival times, not verified per-token ITL. Review the request records and before/after metrics snapshots before interpreting any run.
+The server is temporary; the Docker volume and image remain for later runs. The client records token-ID event arrivals; per-token intervals are available only when every token-bearing event has exactly one token and include client/network effects. Review the request records and before/after metrics snapshots before interpreting any run.

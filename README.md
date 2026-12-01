@@ -29,7 +29,7 @@ agent-kv-bench --model Qwen/Qwen3-8B --concurrency 2 --turns 2 \
 
 正式测试前用 `--help` 查看参数，确认固定 tokenizer revision，检查初始 token 长度、服务端输出长度和缓存命中；依次重启服务及独立缓存后，扫描四组 × 七档并发 × 两档等待时间并重复。每次输出目录必须是新目录；包含运行参数、逐请求 JSONL、完整的前后 Prometheus 快照及错误记录。结果和本地数据默认不纳入 Git。
 
-流式响应以 chunk 为单位计时，不能直接当作逐 token ITL。当前尚未实现硬件双向带宽微基准、逐 token 遥测、自动扫描/缓存清理、统计绘图及 nsys 自动采集；这些是正式测量前的后续工作。公平性要求及限制见 [实验协议](docs/protocol.md)。
+客户端使用 vLLM 的 `return_token_ids` 流式扩展记录 token 事件并保留精确的多轮历史。只有每个含 token 的事件都恰含一个 token 时才计算客户端逐 token 到达间隔；网络和缓冲仍会影响测量。当前尚未实现硬件双向带宽微基准、自动扫描/缓存清理、统计绘图及 nsys 自动采集；这些是正式测量前的后续工作。公平性要求及限制见 [实验协议](docs/protocol.md)。
 
 ```bash
 pytest

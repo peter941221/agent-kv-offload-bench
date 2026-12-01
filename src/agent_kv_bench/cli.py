@@ -1,4 +1,4 @@
-"""Minimal streaming workload runner; timestamps refer to SSE chunks, not tokens."""
+"""Streaming vLLM workload runner with validated token-ID event timing."""
 
 import argparse
 import asyncio
@@ -55,9 +55,10 @@ async def metrics(client, base_url, path):
 async def stream_request(client, args, prompt):
     payload = {"model": args.model, "prompt": prompt, "max_tokens": args.output_tokens,
                "temperature": 0, "ignore_eos": True, "stream": True,
-               "stream_options": {"include_usage": True}}
+               "stream_options": {"include_usage": True}, "return_token_ids": True}
     start = time.perf_counter()
-    chunks, timestamps, usage, finish_reason = [], [], None, None
+    chunks, timestamps, token_events, output_ids = [], [], [], []
+    usage, finish_reason = None, None
     done = False
     async with client.stream("POST", f"{args.base_url}/v1/completions", json=payload) as response:
         response.raise_for_status()
@@ -71,6 +72,7 @@ async def stream_request(client, args, prompt):
             if not data:
                 continue
             event = json.loads(data)
+            arrival = time.perf_counter() - start
             if event.get("error"):
                 raise RuntimeError(str(event["error"]))
             if event.get("usage") is not None:
@@ -81,11 +83,29 @@ async def stream_request(client, args, prompt):
                 chunk = choice.get("text", "")
                 if chunk:
                     chunks.append(chunk)
-                    timestamps.append(time.perf_counter() - start)
+                    timestamps.append(arrival)
+                ids = choice.get("token_ids") or []
+                if ids:
+                    if not isinstance(ids, list) or any(type(token) is not int for token in ids):
+                        raise RuntimeError("Server returned invalid token IDs")
+                    output_ids.extend(ids)
+                    token_events.append({"arrival_seconds": arrival, "token_ids": ids})
     if not done:
         raise RuntimeError("Stream ended without [DONE]")
+    if not output_ids:
+        raise RuntimeError("Server returned no token IDs; return_token_ids support is required")
+    if usage is not None and usage.get("completion_tokens") is not None:
+        if usage["completion_tokens"] != len(output_ids):
+            raise RuntimeError("Streamed token IDs do not match server completion usage")
+    one_token_per_event = all(len(event["token_ids"]) == 1 for event in token_events)
+    token_arrivals = [event["arrival_seconds"] for event in token_events]
     return {"text": "".join(chunks), "chunk_arrival_seconds": timestamps,
-            "ttft_seconds": timestamps[0] if timestamps else None,
+            "output_token_ids": output_ids, "token_events": token_events,
+            "one_token_per_event": one_token_per_event,
+            "token_inter_arrival_seconds": ([b - a for a, b in zip(token_arrivals, token_arrivals[1:])]
+                                            if one_token_per_event else None),
+            "ttft_seconds": token_arrivals[0],
+            "first_text_seconds": timestamps[0] if timestamps else None,
             "elapsed_seconds": time.perf_counter() - start,
             "usage": usage, "finish_reason": finish_reason}
 
@@ -110,9 +130,9 @@ async def run(args, tokenizer):
                 try:
                     result = await stream_request(client, args, prompt)
                     text = result.pop("text")
-                    output_ids = tokenizer.encode(text, add_special_tokens=False)
+                    output_ids = result["output_token_ids"]
                     record.update(result)
-                    record["retokenized_output_tokens"] = len(output_ids)
+                    record["retokenized_output_tokens"] = len(tokenizer.encode(text, add_special_tokens=False))
                     records.append(record)
                     if turn + 1 < args.turns:
                         await asyncio.sleep(args.tool_wait)
