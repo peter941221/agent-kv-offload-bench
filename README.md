@@ -6,6 +6,8 @@
 
 实验服务建议使用 Linux + NVIDIA GPU。先固定并记录已验证的 vLLM/LMCache 版本、镜像摘要、模型及 tokenizer revision；GPU 环境和 Python 客户端可以分开。Docker 的服务容器通常需要 `--gpus all --ipc=host --ulimit memlock=-1 --ulimit stack=67108864`，并按宿主机内存调整 offload 容量。`configs/experiment.example.json` 是方案示例，不会自动配置命令行或服务。详见 [实验协议](docs/protocol.md)。
 
+使用 WSL 2 时，按 Linux 虚拟机实际可用内存设置 offload，而非按 Windows 物理内存设置。WSL 和桌面 GPU 占用、PCIe 可见性及锁页限制可能影响测量，应记录并单独验证，不能直接将结果等同于原生 Linux。
+
 ```bash
 python -m venv .venv
 source .venv/bin/activate
