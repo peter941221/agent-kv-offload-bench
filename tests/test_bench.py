@@ -1,10 +1,11 @@
 import asyncio
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
 
-from agent_kv_bench.cli import stream_request, token_sequence
+from agent_kv_bench.cli import metrics, stream_request, token_sequence
 
 
 class FakeTokenizer:
@@ -39,4 +40,17 @@ def test_stream_timing_and_usage():
         assert len(result["chunk_arrival_seconds"]) == 2
         assert result["usage"]["completion_tokens"] == 2
         assert result["finish_reason"] == "length"
+    asyncio.run(exercise())
+
+
+def test_metrics_records_exception_type_when_message_is_empty():
+    async def exercise():
+        async def handler(request):
+            raise httpx.ReadError("")
+        path = Mock()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            error = await metrics(client, "http://test", path)
+        assert error == "ReadError: "
+        path.write_text.assert_not_called()
+
     asyncio.run(exercise())

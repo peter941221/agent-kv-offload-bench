@@ -49,7 +49,7 @@ async def metrics(client, base_url, path):
         path.write_text(response.text, encoding="utf-8")
         return None
     except httpx.HTTPError as exc:
-        return str(exc)
+        return f"{type(exc).__name__}: {exc}"
 
 
 async def stream_request(client, args, prompt):
