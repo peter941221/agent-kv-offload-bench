@@ -10,6 +10,8 @@
 
 一个已验证的 RTX 5090 + WSL 2 纯 GPU 冒烟测试及复现步骤见 [WSL 冒烟测试](docs/wsl-smoke.md)。
 Native 和 LMCache 的初步验证、失败记录及 WSL 限制见 [卸载验证记录](docs/offload-validation.md)。
+锁页内存双向搬运与模拟 GEMV 的初步测试见 [PCIe 微基准](docs/pcie-microbenchmark.md)。
+28K 初始上下文的探索性运行与限制见 [长上下文预实验](docs/long-context-preflight.md)。
 
 ```bash
 python -m venv .venv
@@ -29,6 +31,8 @@ agent-kv-bench --model Qwen/Qwen3-8B --concurrency 2 --turns 2 \
 ```
 
 正式测试前用 `--help` 查看参数，确认固定 tokenizer revision，检查初始 token 长度、服务端输出长度和缓存命中；依次重启服务及独立缓存后，扫描四组 × 七档并发 × 两档等待时间并重复。每次输出目录必须是新目录；包含运行参数、逐请求 JSONL、完整的前后 Prometheus 快照及错误记录。结果和本地数据默认不纳入 Git。
+
+使用 `agent-kv-report results/smoke` 汇总单次运行的 TTFT、客户端 token 到达间隔、请求成功数及样本量。汇总的吞吐包含准备负载和采集指标的时间，不代表稳态吞吐；没有预先定义 SLO 时不报告 goodput。
 
 客户端使用 vLLM 的 `return_token_ids` 流式扩展记录 token 事件并保留精确的多轮历史。只有每个含 token 的事件都恰含一个 token 时才计算客户端逐 token 到达间隔；网络和缓冲仍会影响测量。当前尚未实现硬件双向带宽微基准、自动扫描/缓存清理、统计绘图及 nsys 自动采集；这些是正式测量前的后续工作。公平性要求及限制见 [实验协议](docs/protocol.md)。
 
