@@ -117,6 +117,15 @@ async def run(args, tokenizer):
     metadata["started_unix_seconds"] = time.time()
     (args.output / "config.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     records = []
+    records_path = args.output / "requests.jsonl"
+    records_path.touch(exist_ok=False)
+
+    def save_record(record):
+        # Persist completed requests immediately so an interrupted run retains evidence.
+        with records_path.open("a", encoding="utf-8") as output:
+            output.write(json.dumps(record, ensure_ascii=False) + "\n")
+        records.append(record)
+
     shared = token_sequence(tokenizer, args.shared_tokens, args.seed)
     async with httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=30.0), trust_env=False) as client:
         before_error = await metrics(client, args.base_url, args.output / "metrics_before.prom")
@@ -133,19 +142,16 @@ async def run(args, tokenizer):
                     output_ids = result["output_token_ids"]
                     record.update(result)
                     record["retokenized_output_tokens"] = len(tokenizer.encode(text, add_special_tokens=False))
-                    records.append(record)
-                    if turn + 1 < args.turns:
-                        await asyncio.sleep(args.tool_wait)
-                        prompt += output_ids + token_sequence(tokenizer, args.tool_tokens, f"{args.seed}:tool:{index}:{turn}")
                 except Exception as exc:
                     record["error"] = f"{type(exc).__name__}: {exc}"
-                    records.append(record)
+                    save_record(record)
                     break
+                save_record(record)
+                if turn + 1 < args.turns:
+                    await asyncio.sleep(args.tool_wait)
+                    prompt += output_ids + token_sequence(tokenizer, args.tool_tokens, f"{args.seed}:tool:{index}:{turn}")
         await asyncio.gather(*(agent(index) for index in range(args.concurrency)))
         after_error = await metrics(client, args.base_url, args.output / "metrics_after.prom")
-    with (args.output / "requests.jsonl").open("w", encoding="utf-8") as output:
-        for record in records:
-            output.write(json.dumps(record, ensure_ascii=False) + "\n")
     summary = {"finished_unix_seconds": time.time(), "requests_recorded": len(records),
                "errors": sum("error" in record for record in records),
                "metrics_before_error": before_error, "metrics_after_error": after_error}

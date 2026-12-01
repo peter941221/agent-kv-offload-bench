@@ -1,12 +1,14 @@
 import asyncio
 import json
+import tempfile
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import httpx
 import pytest
 
-from agent_kv_bench.cli import metrics, stream_request, token_sequence
+from agent_kv_bench.cli import metrics, run, stream_request, token_sequence
 
 
 class FakeTokenizer:
@@ -96,3 +98,34 @@ def test_metrics_records_exception_type_when_message_is_empty():
         path.write_text.assert_not_called()
 
     asyncio.run(exercise())
+
+
+def test_completed_request_is_saved_before_later_client_failure(monkeypatch):
+    class BrokenToolTokenizer(FakeTokenizer):
+        def encode(self, text, add_special_tokens=False):
+            if text.startswith("document_"):
+                raise RuntimeError("tool generation failed")
+            return super().encode(text, add_special_tokens)
+
+    async def handler(request):
+        if request.url.path == "/metrics":
+            return httpx.Response(200, text="metrics")
+        return httpx.Response(200, text='data: {"choices":[{"text":"x","token_ids":[7],"finish_reason":"length"}]}\n'
+                                      'data: {"choices":[],"usage":{"completion_tokens":1}}\n'
+                                      'data: [DONE]\n')
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr("agent_kv_bench.cli.httpx.AsyncClient",
+                        lambda **kwargs: real_client(transport=httpx.MockTransport(handler)))
+    with tempfile.TemporaryDirectory() as directory:
+        output = Path(directory) / "run"
+        args = SimpleNamespace(output=output, seed=1, shared_tokens=0, context_tokens=0,
+                               tool_tokens=1, tool_wait=0, stagger=0, turns=2,
+                               concurrency=1, base_url="http://test", model="m", output_tokens=1)
+        with pytest.raises(RuntimeError, match="tool generation failed"):
+            asyncio.run(run(args, BrokenToolTokenizer()))
+        records = [json.loads(line) for line in (output / "requests.jsonl").read_text().splitlines()]
+        assert len(records) == 1
+        assert records[0]["output_token_ids"] == [7]
+        assert "error" not in records[0]
+        assert not (output / "summary.json").exists()
