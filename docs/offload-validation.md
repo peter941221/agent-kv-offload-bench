@@ -14,6 +14,14 @@ Using the PRD's built-in `LMCacheConnectorV1` failed at startup: the image's LMC
 
 LMCache's [dynamic connector documentation](https://docs.lmcache.ai/legacy/api_reference/dynamic_connector.html) marks in-process mode deprecated. Its [compatibility guide](https://docs.lmcache.ai/getting_started/compatibility.html) requires checking the complete runtime, connector, model, and backend combination; a successful import or startup is insufficient. The example `scripts/serve.sh` uses the dynamic in-process path by default and accepts a `LMCACHE_KV_TRANSFER_CONFIG` JSON override, but that alone does not solve the vLLM 0.34.0 incompatibility above. Use the same verified vLLM version across arms before comparing them.
 
+## Same-image vLLM 0.33.0 follow-up
+
+The official `lmcache/vllm-openai` image with digest `sha256:70ae54404b399d30dae6b30f73c686627973bbb0a6ac3e2c07146eaded45b621` contains vLLM 0.33.0, LMCache 0.5.7.post1 and PyTorch 2.14.0+cu130. The image was run as root only to reuse the previously downloaded root-owned model cache volume. The same model revision, WSL host, GPU, 256 MiB GPU KV allocation, 1 GiB configured CPU pool, concurrency, initial token counts, output limit and tool cadence were used for separate cold-start Native and in-process LMCache runs. These follow-up runs used the newer client that carries exact generated token IDs into later turns. Individual generated tokens and arrival order may differ between runs.
+
+Both runs completed 12/12 requests, each with 16 reported output tokens and one token per streamed event; neither recorded a preemption. Native external prefix-cache queries/hits went from 0/0 to 9,120/5,824 tokens. Its after snapshot contained 486,014,976 store bytes and 858,783,744 load bytes; these transfer series were absent from the initial snapshot. LMCache external prefix-cache queries/hits went from 0/0 to 9,120/5,376 tokens, and LMCache logs recorded both storage and retrieval. See local `results/native-v033-smoke/` and `results/lmcache-v033-smoke/` for flags, logs and snapshots.
+
+These observations validate basic function for this model and short workload only. They do not validate output quality, long contexts, other concurrency levels, memory pinning in LMCache, actual DMA overlap, or comparative performance. The vLLM 0.33.0 Native process also reported `PIN_MEMORY=False` on this WSL host. The configured cache sizes have not been shown to represent equal usable CPU capacity across connectors. Use native Linux and verify pinning and exact versions before interpreting the intended hardware comparison.
+
 ## FP8 KV cache and token-ID client
 
 With the same 256 MiB KV budget, `--kv-cache-dtype fp8` reported a 3,584-token GPU cache. All 12 requests in the same small workload finished with 16 output tokens. This capacity observation applies to this specific smoke configuration and does not measure accuracy or performance. See `results/fp8-smoke/` locally.
