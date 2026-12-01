@@ -1,0 +1,34 @@
+# agent-kv-offload-bench
+
+单卡多 Agent KV Cache 实验骨架，对比 GPU prefix caching、vLLM 原生 CPU offload、LMCache 和 FP8 KV cache。当前提供可运行的初步负载生成器与服务启动模板；尚无经过目标 GPU 验证的版本组合、性能数据或实验结论。
+
+## 准备
+
+实验服务建议使用 Linux + NVIDIA GPU。先固定并记录已验证的 vLLM/LMCache 版本、镜像摘要、模型及 tokenizer revision；GPU 环境和 Python 客户端可以分开。Docker 的服务容器通常需要 `--gpus all --ipc=host --ulimit memlock=-1 --ulimit stack=67108864`，并按宿主机内存调整 offload 容量。`configs/experiment.example.json` 是方案示例，不会自动配置命令行或服务。详见 [实验协议](docs/protocol.md)。
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -e '.[dev]'
+bash scripts/hardware-info.sh | tee hardware.txt
+# 在已经配置好 vLLM 的服务环境中运行：
+bash scripts/serve.sh gpu
+```
+
+服务就绪后，在客户端终端执行一组小规模冒烟测试（下载对应 tokenizer 需要网络或本地缓存）：
+
+```bash
+agent-kv-bench --model Qwen/Qwen3-8B --concurrency 2 --turns 2 \
+  --shared-tokens 100 --context-tokens 500 --tool-tokens 32 --output-tokens 32 \
+  --output results/smoke
+```
+
+正式测试前用 `--help` 查看参数，确认固定 tokenizer revision，检查初始 token 长度、服务端输出长度和缓存命中；依次重启服务及独立缓存后，扫描四组 × 七档并发 × 两档等待时间并重复。每次输出目录必须是新目录；包含运行参数、逐请求 JSONL、完整的前后 Prometheus 快照及错误记录。结果和本地数据默认不纳入 Git。
+
+流式响应以 chunk 为单位计时，不能直接当作逐 token ITL。当前尚未实现硬件双向带宽微基准、逐 token 遥测、自动扫描/缓存清理、统计绘图及 nsys 自动采集；这些是正式测量前的后续工作。公平性要求及限制见 [实验协议](docs/protocol.md)。
+
+```bash
+pytest
+```
+
+默认采用小而独立的原子提交；提交前检查内容，避免纳入模型、运行数据、凭据或大型追踪文件。

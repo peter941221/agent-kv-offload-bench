@@ -1,0 +1,18 @@
+{
+  "model": "Qwen/Qwen3-8B",
+  "model_revision": "REPLACE_WITH_MODEL_COMMIT",
+  "vllm_image_digest": "REPLACE_WITH_TESTED_IMAGE_DIGEST",
+  "lmcache_version": "REPLACE_WITH_TESTED_VERSION",
+  "arms": ["gpu", "native", "lmcache", "fp8"],
+  "concurrency": [1, 2, 3, 4, 6, 8, 12],
+  "tool_wait_seconds": [1.0, 4.0],
+  "turns": 6,
+  "shared_tokens": 2000,
+  "context_tokens": 26000,
+  "tool_tokens": 512,
+  "output_tokens": 256,
+  "seed": 42,
+  "gpu_memory_utilization": 0.88,
+  "max_model_len": 36864,
+  "offload_gib": 36
+}
