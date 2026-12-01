@@ -12,7 +12,10 @@ case "$arm" in
   lmcache)
     export LMCACHE_CONFIG_FILE="${LMCACHE_CONFIG_FILE:-$(pwd)/configs/lmcache.yaml}"
     export VLLM_WORKER_MULTIPROC_METHOD=spawn
-    args+=(--kv-transfer-config '{"kv_connector":"LMCacheConnectorV1","kv_role":"kv_both"}') ;;
+    # LMCache >=0.5.7 moved its in-process connector out of the old import path.
+    # Override this JSON when using a different, verified connector/version.
+    lmcache_connector='{"kv_connector":"LMCacheConnectorV1Dynamic","kv_role":"kv_both","kv_connector_module_path":"lmcache.inprocess.integration.vllm.lmcache_connector_v1"}'
+    args+=(--kv-transfer-config "${LMCACHE_KV_TRANSFER_CONFIG:-$lmcache_connector}") ;;
   fp8) args+=(--kv-cache-dtype fp8) ;;
   *) echo "Unknown arm: $arm" >&2; exit 2 ;;
 esac
