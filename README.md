@@ -9,6 +9,7 @@
 使用 WSL 2 时，按 Linux 虚拟机实际可用内存设置 offload，而非按 Windows 物理内存设置。WSL 和桌面 GPU 占用、PCIe 可见性及锁页限制可能影响测量，应记录并单独验证，不能直接将结果等同于原生 Linux。
 
 一个已验证的 RTX 5090 + WSL 2 纯 GPU 冒烟测试及复现步骤见 [WSL 冒烟测试](docs/wsl-smoke.md)。
+Native 和 LMCache 的初步验证、失败记录及 WSL 限制见 [卸载验证记录](docs/offload-validation.md)。
 
 ```bash
 python -m venv .venv
