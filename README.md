@@ -35,6 +35,19 @@ agent-kv-bench --model Qwen/Qwen3-8B --concurrency 2 --turns 2 \
 
 使用 `agent-kv-report results/smoke` 汇总单次运行的 TTFT、客户端 token 到达间隔、请求成功数及样本量。汇总的吞吐包含准备负载和采集指标的时间，不代表稳态吞吐；没有预先定义 SLO 时不报告 goodput。
 
+公平对比可以从一组完整成功、固定 tokenizer revision 的参考闭环运行导出固定轨迹，再用于每个实验组。导出时会重建并核对每轮输入哈希；重放使用相同的输入 token，即使当前组的输出不同也不会改变下一轮输入。实际输出和参考输出均会保存：
+
+```bash
+agent-kv-trace results/reference-run --output results/fixed-trace.json
+agent-kv-bench --base-url http://localhost:18000 --model Qwen/Qwen3-8B \
+  --tokenizer-revision <与参考运行相同的 revision> \
+  --concurrency <参考运行并发数> --turns <参考运行轮数> \
+  --output-tokens <参考运行输出长度> --trace results/fixed-trace.json \
+  --output results/replay-run
+```
+
+重放保持闭环等待，即请求完成时间不同会导致后续到达时间不同；它不是固定到达时间的开放循环。输入来自轨迹，`--shared-tokens`、`--context-tokens`、`--tool-tokens` 和 `--seed` 不重新生成输入；工具等待和错峰参数仍由当前命令指定。运行目录包含轨迹快照和 SHA-256。未传 `--trace` 时仍使用各组实际生成的历史，两类结果应分别报告；当前合成输入不代表真实 Agent 工作负载。
+
 客户端使用 vLLM 的 `return_token_ids` 流式扩展记录 token 事件并保留精确的多轮历史。输入与工具 token 在流开始前生成，序列化和落盘交由工作线程；网络、缓冲及线程竞争仍会影响测量。只有每个含 token 的事件都恰含一个 token 时才计算客户端逐 token 到达间隔。当前尚未实现自动扫描/缓存清理、统计绘图及 nsys 自动采集；这些是正式测量前的后续工作。公平性要求及限制见 [实验协议](docs/protocol.md)。
 
 ```bash

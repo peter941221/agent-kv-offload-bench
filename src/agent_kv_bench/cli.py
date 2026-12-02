@@ -25,6 +25,7 @@ def parser():
     p.add_argument("--tool-wait", type=float, default=1.0)
     p.add_argument("--stagger", type=float, default=0.25)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--trace", type=Path, help="Replay fixed prompts from an exported reference trace")
     p.add_argument("--output", type=Path, required=True)
     return p
 
@@ -137,9 +138,19 @@ async def stream_request(client, args, prompt, prepared_body=None):
 
 
 async def run(args, tokenizer):
+    trace_path = getattr(args, "trace", None)
+    trace, trace_sha256, trace_bytes = None, None, None
+    if trace_path:
+        from agent_kv_bench.trace import load_trace
+        trace, trace_sha256, trace_bytes = await asyncio.to_thread(load_trace, trace_path, args)
     args.output.mkdir(parents=True, exist_ok=False)
+    if trace_bytes is not None:
+        (args.output / "trace.json").write_bytes(trace_bytes)
     metadata = vars(args).copy()
     metadata["output"] = str(args.output)
+    if trace_path:
+        metadata["trace"] = str(trace_path)
+        metadata["trace_sha256"] = trace_sha256
     metadata["started_unix_seconds"] = time.time()
     (args.output / "config.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     records = []
@@ -156,17 +167,22 @@ async def run(args, tokenizer):
             await asyncio.to_thread(save_record_sync, record)
             records.append(record)
 
-    prompts, tool_results = await asyncio.to_thread(prepare_workload, args, tokenizer)
+    if trace is None:
+        prompts, tool_results = await asyncio.to_thread(prepare_workload, args, tokenizer)
     async with httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=30.0), trust_env=False) as client:
         before_error = await metrics(client, args.base_url, args.output / "metrics_before.prom")
         async def agent(index):
             await asyncio.sleep(index * args.stagger)
-            prompt = prompts[index]
+            prompt = prompts[index] if trace is None else None
             for turn in range(args.turns):
+                if trace is not None:
+                    prompt = trace[index, turn]["prompt_token_ids"]
                 body, digest = await asyncio.to_thread(prepare_request, args, prompt)
                 record = {"agent": index, "turn": turn, "prompt_tokens": len(prompt),
                           "prompt_sha256": digest,
                           "started_unix_seconds": time.time()}
+                if trace is not None:
+                    record["reference_output_token_ids"] = trace[index, turn]["reference_output_token_ids"]
                 try:
                     result = await stream_request(client, args, prompt, prepared_body=body)
                     result.pop("text")
@@ -184,7 +200,8 @@ async def run(args, tokenizer):
                     break
                 if turn + 1 < args.turns:
                     await asyncio.sleep(args.tool_wait)
-                    prompt = await asyncio.to_thread(extend_prompt, prompt, output_ids, tool_results[index][turn])
+                    if trace is None:
+                        prompt = await asyncio.to_thread(extend_prompt, prompt, output_ids, tool_results[index][turn])
         await asyncio.gather(*(agent(index) for index in range(args.concurrency)))
         after_error = await metrics(client, args.base_url, args.output / "metrics_after.prom")
     summary = {"finished_unix_seconds": time.time(), "requests_recorded": len(records),
@@ -201,6 +218,12 @@ def main():
         raise SystemExit("concurrency, turns and output-tokens must be positive")
     if any(getattr(args, key) < 0 for key in ("shared_tokens", "context_tokens", "tool_tokens", "tool_wait", "stagger")):
         raise SystemExit("token counts and wait times must not be negative")
-    from transformers import AutoTokenizer
-    tokenizer = AutoTokenizer.from_pretrained(args.model, revision=args.tokenizer_revision)
+    tokenizer = None
+    if args.trace is None:
+        from transformers import AutoTokenizer
+        tokenizer = AutoTokenizer.from_pretrained(args.model, revision=args.tokenizer_revision)
     raise SystemExit(asyncio.run(run(args, tokenizer)))
+
+
+if __name__ == "__main__":
+    main()
