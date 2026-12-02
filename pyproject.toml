@@ -15,6 +15,7 @@ dev = ["pytest>=8,<10"]
 [project.scripts]
 agent-kv-bench = "agent_kv_bench.cli:main"
 agent-kv-report = "agent_kv_bench.report:main"
+agent-kv-cache-gate = "agent_kv_bench.cache_gate:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

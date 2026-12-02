@@ -1,0 +1,33 @@
+from agent_kv_bench.cache_gate import assess, delta
+
+
+def metrics(gpu, external, load=None):
+    text = (f'vllm:prefix_cache_hits_total{{engine="0"}} {gpu}\n'
+            f'vllm:external_prefix_cache_hits_total{{engine="0"}} {external}\n')
+    if load is not None:
+        text += f'vllm:kv_offload_load_bytes_total{{engine="0"}} {load}\n'
+    return text
+
+
+def test_cache_gate_requires_cpu_hit_gpu_eviction_and_load():
+    good = assess(metrics(0, 0), metrics(16, 512, 10000), 800, True)
+    assert good["status"] == "passed"
+    assert good["load_bytes_before"] is None
+    assert good["load_bytes_delta"] is None
+    assert assess(metrics(0, 0), metrics(16, 0, 10000), 800, True)["status"] == "not_verified"
+    assert assess(metrics(0, 0), metrics(768, 512, 10000), 800, True)["status"] == "not_verified"
+    assert assess(metrics(0, 0), metrics(16, 512), 800, True)["status"] == "not_verified"
+    assert assess(metrics(0, 0), metrics(16, 512, 10000), 800, False)["status"] == "not_verified"
+
+
+def test_cache_gate_rejects_reset_counters():
+    result = assess(metrics(5, 8, 100), metrics(1, 7, 50), 800, True)
+    assert result["status"] == "not_verified"
+    assert result["external_hit_token_delta"] is None
+    assert result["load_bytes_delta"] is None
+
+
+def test_cache_gate_rejects_changed_counter_labels():
+    before = 'vllm:prefix_cache_hits_total{engine="0"} 10\n'
+    after = 'vllm:prefix_cache_hits_total{engine="1"} 20\n'
+    assert delta(before, after, "vllm:prefix_cache_hits_total") is None
