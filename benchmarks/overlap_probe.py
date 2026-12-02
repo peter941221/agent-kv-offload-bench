@@ -1,4 +1,4 @@
-"""Explore a 32K Native reload while a shorter request is decoding.
+"""Explore a 32K CPU KV reload while a shorter request is decoding.
 
 Uses one dedicated cold server. Client timing and metrics do not prove actual
 CUDA overlap or causation; use a separate trace and matched unprofiled runs.
@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import httpx
 
 from agent_kv_bench.cache_gate import counter, delta
-from agent_kv_bench.cli import stream_request
+from agent_kv_bench.cli import prepare_request, stream_request
 from agent_kv_bench.report import percentiles
 
 
@@ -25,6 +25,18 @@ def save(path, value):
 
 def request_args(args, output_tokens):
     return SimpleNamespace(base_url=args.base_url, model=args.model, output_tokens=output_tokens)
+
+
+def prepare_long_request(args, prompt, mode):
+    body, _ = prepare_request(args, prompt)
+    if mode == "recompute":
+        payload = json.loads(body)
+        # Experimental Native connector control; validate its effect via metrics.
+        payload["kv_transfer_params"] = {"max_load_tokens": 0}
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    elif mode != "reload":
+        raise ValueError(f"Unsupported long request mode: {mode}")
+    return body
 
 
 def check(result, output_tokens):
@@ -38,6 +50,15 @@ def intervals_in_window(record, start, end):
         return None
     times = [record["started_unix_seconds"] + x["arrival_seconds"] for x in record["token_events"]]
     return [y - x for x, y in zip(times, times[1:]) if start <= x and y <= end]
+
+
+def summarize_intervals(values):
+    if values is None:
+        return None
+    result = percentiles(values)
+    result["max"] = max(values) if values else None
+    result["p99_sample_warning"] = len(values) < 100
+    return result
 
 
 async def profiler(container, action, session, output):
@@ -94,11 +115,14 @@ async def run(args):
         for key in ("vllm:prefix_cache_queries_total", "vllm:external_prefix_cache_queries_total"):
             if counter(initial, key) != 0:
                 raise RuntimeError(f"Server is not verified cold: {key}")
+        first_a_ids = None
         for name, prompt in (("prepare_a", a), ("pressure_b", b)):
             print(name, flush=True)
             result = await stream_request(client, long_args, prompt)
             save(args.output / f"{name}.json", result)
             check(result, args.long_output)
+            if name == "prepare_a":
+                first_a_ids = result["output_token_ids"]
             await asyncio.sleep(args.settle_seconds)
             await snapshot(name)
 
@@ -117,6 +141,8 @@ async def run(args):
             save(args.output / f"{name}.json", result)
             check(result, args.short_output)
 
+        long_body = await asyncio.to_thread(prepare_long_request, long_args, a, args.long_mode)
+        (args.output / "long_request.json").write_bytes(long_body)
         before = await snapshot("before_overlap")
         if args.profile_container:
             await profiler(args.profile_container, "start", args.profile_session,
@@ -141,10 +167,11 @@ async def run(args):
             await asyncio.sleep(args.after_first_token)
             if short_task.done():
                 raise RuntimeError("Short request completed before the reload was issued")
-            print("reload_a", flush=True)
-            long_task = asyncio.create_task(stream_request(client, long_args, a))
+            long_name = "reload_a" if args.long_mode == "reload" else "recompute_a"
+            print(long_name, flush=True)
+            long_task = asyncio.create_task(stream_request(client, long_args, a, prepared_body=long_body))
             results = await asyncio.gather(short_task, long_task, return_exceptions=True)
-            for name, result in zip(("short_overlap", "reload_a"), results):
+            for name, result in zip(("short_overlap", long_name), results):
                 if isinstance(result, BaseException):
                     save(args.output / f"{name}_error.json", {"error": f"{type(result).__name__}: {result}"})
                 else:
@@ -171,16 +198,24 @@ async def run(args):
     baseline_sample_errors = 0
     for i in range(1, args.baselines + 1):
         item = json.loads((args.output / f"short_baseline_{i}.json").read_text())
-        baselines.append(percentiles(item["token_inter_arrival_seconds"] or []))
+        baselines.append(summarize_intervals(item["token_inter_arrival_seconds"]))
         baseline_samples = json.loads((args.output / f"short_baseline_{i}_scheduler_samples.json").read_text())
         baseline_sample_errors += sum("error" in sample for sample in baseline_samples)
-    summary = {"gpu_hit_token_delta_during_pair": delta(before, after, "vllm:prefix_cache_hits_total"),
+    summary = {"backend": args.backend,
+               "gpu_hit_token_delta_during_pair": delta(before, after, "vllm:prefix_cache_hits_total"),
                "external_hit_token_delta_during_pair": delta(before, after, "vllm:external_prefix_cache_hits_total"),
+               "long_request_mode": args.long_mode,
                "native_load_bytes_before": counter(before, "vllm:kv_offload_load_bytes_total"),
                "native_load_bytes_after": counter(after, "vllm:kv_offload_load_bytes_total"),
                "native_load_bytes_delta": delta(before, after, "vllm:kv_offload_load_bytes_total"),
+               "native_store_bytes_delta": delta(before, after, "vllm:kv_offload_store_bytes_total"),
+               "prompt_tokens_delta_during_pair": delta(before, after, "vllm:prompt_tokens_total"),
+               "generation_tokens_delta_during_pair": delta(before, after, "vllm:generation_tokens_total"),
                "short_baseline_intervals": baselines,
-               "short_intervals_during_long_request": None if overlap_intervals is None else percentiles(overlap_intervals),
+               "short_intervals_during_long_request": summarize_intervals(overlap_intervals),
+               "short_all_intervals": summarize_intervals(short_result["token_inter_arrival_seconds"]),
+               "long_elapsed_seconds": long_result["elapsed_seconds"],
+               "long_output_equals_first_a": long_result["output_token_ids"] == first_a_ids,
                "short_one_token_per_event": short_result["one_token_per_event"],
                "scheduler_samples": len(samples),
                "scheduler_sampling_errors": sum("error" in sample for sample in samples),
@@ -196,10 +231,13 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--base-url", default="http://localhost:18000")
     p.add_argument("--model", default="Qwen/Qwen3-8B")
+    p.add_argument("--backend", choices=("native", "lmcache"), default="native")
     p.add_argument("--prompts", type=Path, required=True)
     p.add_argument("--short-context", type=int, default=1024)
     p.add_argument("--short-output", type=int, default=1024)
     p.add_argument("--long-output", type=int, default=16)
+    p.add_argument("--long-mode", choices=("reload", "recompute"), default="reload",
+                   help="For Native only, cap A's external load at zero; verify behavior in metrics")
     p.add_argument("--baselines", type=int, default=2)
     p.add_argument("--after-first-token", type=float, default=0.5)
     p.add_argument("--settle-seconds", type=float, default=10)
@@ -210,6 +248,8 @@ def main():
     args = p.parse_args()
     if min(args.short_context, args.short_output, args.long_output, args.baselines) < 1 or min(args.after_first_token, args.settle_seconds) < 0 or args.sample_interval <= 0:
         raise SystemExit("Counts must be positive; delays must be nonnegative")
+    if args.backend != "native" and args.long_mode == "recompute":
+        raise SystemExit("Per-request load limiting is only validated for the Native connector")
     raise SystemExit(asyncio.run(run(args)))
 
 

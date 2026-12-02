@@ -5,8 +5,11 @@ from types import SimpleNamespace
 import httpx
 
 from agent_kv_bench.cli import stream_request
-from benchmarks.overlap_probe import intervals_in_window, sample_scheduler
+from benchmarks.overlap_probe import intervals_in_window, prepare_long_request, sample_scheduler, summarize_intervals
 from benchmarks.nsys_overlap_report import analyze
+from benchmarks.nsys_kernel_window import analyze as analyze_kernel_window
+from benchmarks.monitor_server import select_metrics
+from benchmarks.monitor_report import summarize as summarize_monitor
 
 
 def test_window_does_not_invent_grouped_token_intervals():
@@ -15,6 +18,19 @@ def test_window_does_not_invent_grouped_token_intervals():
     assert intervals_in_window(record, 101.5, 103.5) == [1.0]
     record["one_token_per_event"] = False
     assert intervals_in_window(record, 100, 105) is None
+    assert summarize_intervals(None) is None
+    assert summarize_intervals([0.01, 0.2])["p99_sample_warning"] is True
+    assert summarize_intervals([0.01, 0.2])["max"] == 0.2
+
+
+def test_recompute_mode_sends_native_per_request_load_limit():
+    import json
+    args = SimpleNamespace(model="m", output_tokens=16)
+    baseline = json.loads(prepare_long_request(args, [1, 2], "reload"))
+    recompute = json.loads(prepare_long_request(args, [1, 2], "recompute"))
+    assert "kv_transfer_params" not in baseline
+    assert recompute.pop("kv_transfer_params") == {"max_load_tokens": 0}
+    assert recompute == baseline
 
 
 def test_first_token_signal_precedes_stream_completion():
@@ -78,3 +94,44 @@ def test_scheduler_sampler_retains_selected_metrics(monkeypatch):
         assert samples[0]["samples"] == ['vllm:num_requests_running{engine="0"} 1']
 
     asyncio.run(exercise())
+
+
+def test_nvtx_kernel_window_uses_longest_range_and_same_context():
+    with sqlite3.connect(":memory:") as database:
+        database.execute("CREATE TABLE TARGET_INFO_SESSION_START_TIME (utcEpochNs INTEGER)")
+        database.execute("INSERT INTO TARGET_INFO_SESSION_START_TIME VALUES (1000)")
+        database.execute("CREATE TABLE StringIds (id INTEGER, value TEXT)")
+        database.executemany("INSERT INTO StringIds VALUES (?,?)", [(1, "load_kernel"), (2, "decode")])
+        database.execute("CREATE TABLE NVTX_EVENTS (start INTEGER, end INTEGER, text TEXT, textId INTEGER)")
+        database.executemany("INSERT INTO NVTX_EVENTS VALUES (?,?,?,?)",
+                             [(0, 50, "retrieve", None), (100, 200, "retrieve", None)])
+        database.execute("CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL (start INTEGER, end INTEGER, deviceId INTEGER, contextId INTEGER, globalPid INTEGER, streamId INTEGER, shortName INTEGER)")
+        database.executemany("INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?,?,?,?,?,?,?)",
+                             [(110, 120, 0, 1, 9, 3, 1), (130, 140, 0, 1, 9, 3, 1),
+                              (115, 118, 0, 1, 9, 7, 2), (115, 118, 0, 2, 9, 7, 2)])
+        report = analyze_kernel_window(database, "retrieve", "load")
+        assert report["selected_kernel_count"] == 2
+        assert report["other_captured_kernels_intersecting_selected_span"] == 1
+        assert report["kernel_start_utc_epoch_ns"] == 1110
+
+
+def test_monitor_keeps_actual_scheduler_and_cache_series():
+    text = ('# HELP vllm:num_requests_running gauge\n'
+            'vllm:num_requests_running{engine="0"} 1\n'
+            'vllm:num_requests_waiting{engine="0"} 3\n'
+            'vllm:external_prefix_cache_hits_total{engine="0"} 512\n'
+            'vllm:unrelated{engine="0"} 42\n')
+    assert select_metrics(text) == text.splitlines()[1:4]
+
+
+def test_monitor_report_limits_observations_to_request_window_and_keeps_missing():
+    records = [{"started_unix_seconds": 10, "elapsed_seconds": 2}]
+    samples = [{"started_unix_seconds": 9, "samples": ['vllm:num_requests_running{engine="0"} 4']},
+               {"started_unix_seconds": 10, "samples": ['vllm:num_requests_running{engine="0"} 1',
+                                                            'vllm:num_requests_waiting{engine="0"} 3']},
+               {"started_unix_seconds": 11, "error": "unavailable"}]
+    report = summarize_monitor(samples, records)
+    assert report["samples_in_window"] == 2
+    assert report["running"]["max"] == 1
+    assert report["waiting"]["max"] == 3
+    assert report["running"]["missing"] == 1
