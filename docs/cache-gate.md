@@ -1,6 +1,6 @@
 # 32K cache reload gate and consistency control
 
-The gate is a functional check, not a performance benchmark. It sends two distinct token-ID prompts, A → B → A, to a fresh, otherwise idle server. Configure the GPU KV pool to hold one prompt but not both, and the CPU pool to retain the evicted prefix. Keep the raw metrics snapshots, server log, exact configuration and failed runs. The native gate requires evidence of a GPU prefix miss, an external prefix hit, a nonzero Native load counter, and matching greedy token IDs on A's two visits. It currently does not validate LMCache, concurrent decode, timing overlap, or numerical quality beyond those 16 output tokens.
+The gate is a functional check, not a performance benchmark. It sends two distinct token-ID prompts, A → B → A, to a fresh, otherwise idle server. Configure the GPU KV pool to hold one prompt but not both, and the CPU pool to retain the evicted prefix. Keep the raw metrics snapshots, server log, exact configuration and failed runs. The Native gate requires evidence of a GPU prefix miss, an external prefix hit, a nonzero Native load counter, and matching greedy token IDs on A's two visits. The LMCache mode checks GPU misses, external hits and output equality, but always requires manual review of request-specific retrieval logs; it never automatically reports a pass. Neither mode validates concurrent decode, timing overlap, or numerical quality beyond those 16 output tokens.
 
 On a vLLM Native server that has not served any requests, for example:
 
@@ -12,7 +12,7 @@ agent-kv-cache-gate --base-url http://127.0.0.1:18000 \
   --output results/gate-native-32k-01
 ```
 
-The output directory must not exist. The gate saves exact prompts, each response and full per-phase `/metrics` snapshots. The fixed settle delay is not proof that asynchronous stores are complete; inspect logs and metrics. It refuses a server without zero initial GPU and external query counters, or without the Native-specific evidence. Deltas are unknown if labelled series change or reset. A load series appearing for the first time is reported with an unknown baseline and delta; a positive value is evidence, not an invented delta. Retest on a dedicated server after any unexplained result.
+The output directory must not exist. The gate saves exact prompts, each response, the server request ID if provided, and full per-phase `/metrics` snapshots. For an LMCache server, pass `--backend lmcache`; manually correlate the A-return request ID with the server's `Retrieved` log. `needs_log_review` is not a pass and exits nonzero. The fixed settle delay is not proof that asynchronous stores are complete; inspect logs and metrics. It refuses a server without zero initial GPU and external query counters, or without the required Native-specific evidence. Deltas are unknown if labelled series change or reset. A load series appearing for the first time is reported with an unknown baseline and delta; a positive value is evidence, not an invented delta. Retest on a dedicated server after any unexplained result.
 
 ## Local exploratory observation, 2026-12-02
 
@@ -27,6 +27,10 @@ On another fresh GPU-only server, a 1,024-token prefix of B was run first to exe
 ### Exploratory log-probability control
 
 On a further fresh GPU-only server with the same settings, the short B warmup followed by cold A and two hot A requests reproduced the same IDs and hit counts. This time the non-streaming requests asked vLLM for five candidate log probabilities per output token. At the first divergence (the second generated token), both paths had generated `5` first. Cold A reported log probabilities of approximately -2.619 for `5` and -2.744 for `0`; hot A reported approximately -2.636 for both `0` and `5`, and selected `0`. The two hot responses agreed. This observation suggests inspecting the sensitivity of greedy choice to the reported candidate scores, but it does not explain why the scores differ, prove the underlying logits were equal, or establish an acceptable quality threshold. The synthetic input and single cold/hot sequence are insufficient for generalization. Full responses and snapshots are local under `results/logprob-gpu-control-32k-01/`.
+
+### LMCache 32K functional control
+
+On a fresh server using the same image, model, 5 GiB GPU KV pool and WSL platform, the in-process dynamic LMCache connector used a configured 12 GiB CPU pool and 256-token chunks. For the A revisit, GPU prefix hits increased by 4,368 tokens and external hits by 27,631 tokens. The request-specific log for `cmpl-88f75ffc9a90ca04` recorded 27,648 tokens retrieved and a reported size of 3.7969 GB. The metrics and log counts use different granularities; neither is an independently measured physical DMA byte count. The first A output began `55005e` and the reloaded A output began `845555`, so strict output equality failed and the gate remains **not verified**. This is evidence of retrieval in one synthetic single-request sequence, not a numerical-quality or concurrency validation. No allocation-failure warnings were observed in the captured gate log. Raw local files are in `results/gate-lmcache-32k-01/`.
 
 These tests were not designed as a fair latency comparison: the Native and GPU-only sequences differ, warming is incomplete, and there are too few independent trials. No other request was decoding during the A reload. The observations therefore do not answer whether H2D transfers contend with Decode for 3–4 agents.
 

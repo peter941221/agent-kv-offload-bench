@@ -31,7 +31,7 @@ def delta(before, after, name):
     return sum(new_samples[key] - old_samples[key] for key in old_samples)
 
 
-def assess(before, after, context_tokens, same_output):
+def assess(before, after, context_tokens, same_output, backend="native"):
     gpu = delta(before, after, "vllm:prefix_cache_hits_total")
     external = delta(before, after, "vllm:external_prefix_cache_hits_total")
     load_before = counter(before, "vllm:kv_offload_load_bytes_total")
@@ -45,19 +45,31 @@ def assess(before, after, context_tokens, same_output):
                       and prior_external == 0))
     checks = {"gpu_missed_at_least_256_tokens": gpu is not None and gpu <= context_tokens - 256,
               "external_hit_at_least_256_tokens": external is not None and external >= 256,
-              "nonzero_native_load_counter": load_evidence,
               "same_greedy_output_tokens": same_output}
-    return {"status": "passed" if all(checks.values()) else "not_verified", "checks": checks,
+    if backend == "native":
+        checks["nonzero_native_load_counter"] = load_evidence
+        status = "passed" if all(checks.values()) else "not_verified"
+        note = "An absent initial counter is unknown, not zero; output equality is only a small consistency check."
+    elif backend == "lmcache":
+        # External-hit metrics alone are not proof of an LMCache transfer. The
+        # request-specific retrieval log must be reviewed separately.
+        status = "needs_log_review" if all(checks.values()) else "not_verified"
+        checks["request_specific_lmcache_retrieval_review"] = None
+        note = "LMCache retrieval is not automatically verified; inspect the corresponding request log."
+    else:
+        raise ValueError(f"Unsupported backend: {backend}")
+    return {"status": status, "backend": backend, "checks": checks,
             "gpu_hit_token_delta": gpu, "external_hit_token_delta": external,
             "load_bytes_before": load_before, "load_bytes_after": load_after,
             "load_bytes_delta": load_delta,
-            "note": "An absent initial counter is unknown, not zero; output equality is only a small consistency check."}
+            "note": note}
 
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--base-url", default="http://localhost:18000")
     p.add_argument("--model", default="Qwen/Qwen3-8B")
+    p.add_argument("--backend", choices=("native", "lmcache"), default="native")
     p.add_argument("--tokenizer-revision", required=True)
     p.add_argument("--context-tokens", type=int, default=32000)
     p.add_argument("--output-tokens", type=int, default=16)
@@ -114,7 +126,8 @@ async def run(args, tokenizer):
     before = (args.output / "metrics_b_pressure.prom").read_text(encoding="utf-8")
     after = (args.output / "metrics_a_return.prom").read_text(encoding="utf-8")
     result = assess(before, after, args.context_tokens,
-                    records["a_first"]["output_token_ids"] == records["a_return"]["output_token_ids"])
+                    records["a_first"]["output_token_ids"] == records["a_return"]["output_token_ids"],
+                    backend=args.backend)
     result["finished_unix_seconds"] = time.time()
     (args.output / "gate.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     print(json.dumps(result, indent=2), flush=True)

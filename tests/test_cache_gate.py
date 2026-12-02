@@ -31,3 +31,11 @@ def test_cache_gate_rejects_changed_counter_labels():
     before = 'vllm:prefix_cache_hits_total{engine="0"} 10\n'
     after = 'vllm:prefix_cache_hits_total{engine="1"} 20\n'
     assert delta(before, after, "vllm:prefix_cache_hits_total") is None
+
+
+def test_lmcache_gate_never_passes_without_request_log_review():
+    before, after = metrics(0, 0), metrics(16, 512)
+    result = assess(before, after, 800, True, backend="lmcache")
+    assert result["status"] == "needs_log_review"
+    assert result["checks"]["request_specific_lmcache_retrieval_review"] is None
+    assert assess(before, after, 800, False, backend="lmcache")["status"] == "not_verified"
