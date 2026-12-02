@@ -1,6 +1,6 @@
 # agent-kv-offload-bench
 
-单卡多 Agent KV Cache 实验骨架，对比 GPU prefix caching、vLLM 原生 CPU offload、LMCache 和 FP8 KV cache。当前提供可运行的初步负载生成器与服务启动模板；尚无经过目标 GPU 验证的版本组合、性能数据或实验结论。
+单卡多 Agent KV Cache 实验骨架，对比 GPU prefix caching、vLLM 原生 CPU offload、LMCache 和 FP8 KV cache。当前提供初步负载生成器、服务启动模板和缓存回填验证工具；已有目标 GPU 的功能预实验，尚无可用于组间比较的正式性能结论。
 
 ## 准备
 
@@ -12,6 +12,7 @@
 Native 和 LMCache 的初步验证、失败记录及 WSL 限制见 [卸载验证记录](docs/offload-validation.md)。
 锁页内存双向搬运与模拟 GEMV 的初步测试见 [PCIe 微基准](docs/pcie-microbenchmark.md)。
 28K 初始上下文的探索性运行与限制见 [长上下文预实验](docs/long-context-preflight.md)。
+32K 缓存回填检查和输出一致性复核见 [回填门槛验证](docs/cache-gate.md)。
 
 ```bash
 python -m venv .venv
@@ -34,7 +35,7 @@ agent-kv-bench --model Qwen/Qwen3-8B --concurrency 2 --turns 2 \
 
 使用 `agent-kv-report results/smoke` 汇总单次运行的 TTFT、客户端 token 到达间隔、请求成功数及样本量。汇总的吞吐包含准备负载和采集指标的时间，不代表稳态吞吐；没有预先定义 SLO 时不报告 goodput。
 
-客户端使用 vLLM 的 `return_token_ids` 流式扩展记录 token 事件并保留精确的多轮历史。只有每个含 token 的事件都恰含一个 token 时才计算客户端逐 token 到达间隔；网络和缓冲仍会影响测量。当前尚未实现硬件双向带宽微基准、自动扫描/缓存清理、统计绘图及 nsys 自动采集；这些是正式测量前的后续工作。公平性要求及限制见 [实验协议](docs/protocol.md)。
+客户端使用 vLLM 的 `return_token_ids` 流式扩展记录 token 事件并保留精确的多轮历史。输入与工具 token 在流开始前生成，序列化和落盘交由工作线程；网络、缓冲及线程竞争仍会影响测量。只有每个含 token 的事件都恰含一个 token 时才计算客户端逐 token 到达间隔。当前尚未实现自动扫描/缓存清理、统计绘图及 nsys 自动采集；这些是正式测量前的后续工作。公平性要求及限制见 [实验协议](docs/protocol.md)。
 
 ```bash
 pytest
