@@ -67,6 +67,14 @@ JOIN CUPTI_ACTIVITY_KIND_RUNTIME AS api USING (correlationId)
 JOIN StringIds AS name ON name.id = api.nameId;
 ```
 
+## Native trace with two 32K requests
+
+A 10.5 GiB GPU KV pool held 76,448 tokens on this server. The Native CPU pool was 16 GiB and the model limit was 36,864. The probe prepared a 32,000-token A prompt, then sent two distinct 24,000-token pressure prompts. It started a disjoint 32,000-token background request for 512 generated tokens and sent A for 16 generated tokens after the first background token plus 0.5 seconds. The two baseline requests used the same background prompt. Detailed iteration logging and deferred Nsight capture were enabled.
+
+The pair recorded 32,016 external-hit tokens and a 4,720,951,296-byte Native load-counter increase, including the small background load. Nsight captured a 4,718,592,000-byte pageable H2D copy lasting 1,015.54 ms. It intersected zero captured kernels in the same process and CUDA context. The correlated driver call returned 0.38 ms before the copy ended. The background request's largest client token gap was 1,033.76 ms, compared with 23.00 and 21.45 ms in the two baselines. Client and GPU times are from separate clocks and were not independently calibrated for this run.
+
+Detailed server logs recorded 15 consecutive iterations with two generation requests and two generation tokens. Both 32K requests could share a generation batch once the reload finished. During the copy window, the GPU trace again showed serialization. This is one trace with a larger KV pool and two requests, with output equality still unresolved. Evidence is in `results/native-long-overlap-001/`. The probe accepts optional prompt C through `--prompts` and the background context length through `--short-context`.
+
 ## LMCache traced mechanism probe
 
 On a separate fresh WSL server with the same GPU KV allocation, the deprecated in-process LMCache connector and a configured 12 GiB CPU pool, the same 32K/1K request sequence was collected with deferred Nsight tracing. The paired external-prefix hit delta was 31,774 tokens. The long request `cmpl-8f60f0f1cc7c2995` has a corresponding LMCache log reporting 32,000 retrieved tokens and a reported size of 4.3945 GB. The number may include connector chunk alignment and previously resident tokens; it is not an independent physical PCIe-byte measurement. Its returned output IDs differed from the first A response, so this run is not a validated quality or fair performance comparison.
