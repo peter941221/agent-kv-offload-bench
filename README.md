@@ -13,6 +13,7 @@ Native 和 LMCache 的初步验证、失败记录及 WSL 限制见 [卸载验证
 锁页内存双向搬运与模拟 GEMV 的初步测试见 [PCIe 微基准](docs/pcie-microbenchmark.md)。
 28K 初始上下文的探索性运行与限制见 [长上下文预实验](docs/long-context-preflight.md)。
 32K 缓存回填检查和输出一致性复核见 [回填门槛验证](docs/cache-gate.md)。
+自编长文本问答的冷算、热缓存和回填探针见 [质量探针记录](docs/quality-probe.md)。
 
 ```bash
 python -m venv .venv
