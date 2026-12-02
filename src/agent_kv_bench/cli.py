@@ -77,7 +77,7 @@ async def metrics(client, base_url, path):
         return f"{type(exc).__name__}: {exc}"
 
 
-async def stream_request(client, args, prompt, prepared_body=None):
+async def stream_request(client, args, prompt, prepared_body=None, first_token_event=None):
     if prepared_body is None:
         prepared_body, _ = await asyncio.to_thread(prepare_request, args, prompt)
     started_wall = time.time()
@@ -120,6 +120,8 @@ async def stream_request(client, args, prompt, prepared_body=None):
                         raise RuntimeError("Server returned invalid token IDs")
                     output_ids.extend(ids)
                     token_events.append({"arrival_seconds": arrival, "token_ids": ids})
+                    if first_token_event is not None:
+                        first_token_event.set()
     if not done:
         raise RuntimeError("Stream ended without [DONE]")
     if not output_ids:
