@@ -29,8 +29,8 @@ def test_unique_deterministic_contexts():
 def test_stream_timing_and_usage():
     async def exercise():
         body = '\n'.join([
-            'data: {"choices":[{"text":"hello","token_ids":[12],"finish_reason":null}]}',
-            'data: {"choices":[{"text":" world","token_ids":[34],"finish_reason":"length"}]}',
+            'data: {"id":"request-1","choices":[{"text":"hello","token_ids":[12],"finish_reason":null}]}',
+            'data: {"id":"request-1","choices":[{"text":" world","token_ids":[34],"finish_reason":"length"}]}',
             'data: {"choices":[],"usage":{"completion_tokens":2}}',
             'data: [DONE]', '',
         ])
@@ -47,6 +47,7 @@ def test_stream_timing_and_usage():
         assert result["usage"]["completion_tokens"] == 2
         assert result["finish_reason"] == "length"
         assert result["output_token_ids"] == [12, 34]
+        assert result["request_id"] == "request-1"
         assert result["one_token_per_event"] is True
         assert len(result["token_inter_arrival_seconds"]) == 1
     asyncio.run(exercise())

@@ -83,7 +83,7 @@ async def stream_request(client, args, prompt, prepared_body=None):
     started_wall = time.time()
     start = time.perf_counter()
     chunks, timestamps, token_events, output_ids = [], [], [], []
-    usage, finish_reason = None, None
+    usage, finish_reason, request_id = None, None, None
     done = False
     async with client.stream("POST", f"{args.base_url}/v1/completions", content=prepared_body,
                              headers={"Content-Type": "application/json"}) as response:
@@ -101,6 +101,10 @@ async def stream_request(client, args, prompt, prepared_body=None):
             event = json.loads(data)
             if event.get("error"):
                 raise RuntimeError(str(event["error"]))
+            if event.get("id") is not None:
+                if not isinstance(event["id"], str) or (request_id is not None and request_id != event["id"]):
+                    raise RuntimeError("Server returned an invalid or inconsistent request ID")
+                request_id = event["id"]
             if event.get("usage") is not None:
                 usage = event["usage"]
             for choice in event.get("choices", []):
@@ -125,7 +129,7 @@ async def stream_request(client, args, prompt, prepared_body=None):
             raise RuntimeError("Streamed token IDs do not match server completion usage")
     one_token_per_event = all(len(event["token_ids"]) == 1 for event in token_events)
     token_arrivals = [event["arrival_seconds"] for event in token_events]
-    return {"text": "".join(chunks), "started_unix_seconds": started_wall,
+    return {"text": "".join(chunks), "started_unix_seconds": started_wall, "request_id": request_id,
             "chunk_arrival_seconds": timestamps,
             "output_token_ids": output_ids, "token_events": token_events,
             "one_token_per_event": one_token_per_event,
