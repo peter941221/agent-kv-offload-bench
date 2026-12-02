@@ -3,9 +3,10 @@ import sqlite3
 from types import SimpleNamespace
 
 import httpx
+import pytest
 
 from agent_kv_bench.cli import stream_request
-from benchmarks.overlap_probe import intervals_in_window, prepare_long_request, sample_scheduler, summarize_intervals
+from benchmarks.overlap_probe import intervals_in_window, prepare_long_request, run, sample_scheduler, summarize_intervals
 from benchmarks.nsys_overlap_report import analyze
 from benchmarks.nsys_kernel_window import analyze as analyze_kernel_window
 from benchmarks.monitor_server import select_metrics
@@ -31,6 +32,15 @@ def test_recompute_mode_sends_native_per_request_load_limit():
     assert "kv_transfer_params" not in baseline
     assert recompute.pop("kv_transfer_params") == {"max_load_tokens": 0}
     assert recompute == baseline
+
+
+def test_third_pressure_prompt_must_have_a_distinct_prefix(tmp_path):
+    prompts = tmp_path / "prompts.json"
+    prompts.write_text('{"A": [1, 4], "B": [2, 5], "C": [1, 6]}')
+    args = SimpleNamespace(prompts=prompts, short_context=2, output=tmp_path / "run")
+    with pytest.raises(ValueError, match="distinct first tokens"):
+        asyncio.run(run(args))
+    assert not args.output.exists()
 
 
 def test_first_token_signal_precedes_stream_completion():

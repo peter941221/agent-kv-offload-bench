@@ -94,8 +94,14 @@ async def run(args):
     prompt_bytes = args.prompts.read_bytes()
     prompts = json.loads(prompt_bytes)
     a, b = prompts["A"], prompts["B"]
-    if len(a) < args.short_context or len(b) < 1 or a[0] == b[0] or 220 in (a[0], b[0]):
-        raise ValueError("Prompts must have distinct first tokens and sufficient A length")
+    setup = [("prepare_a", a), ("pressure_b", b)]
+    if "C" in prompts:
+        setup.append(("pressure_c", prompts["C"]))
+    if not all(prompt for _, prompt in setup) or len(a) < args.short_context:
+        raise ValueError("Preparation prompts must be nonempty and A must cover the Decode context")
+    first_tokens = {prompt[0] for _, prompt in setup}
+    if len(first_tokens) != len(setup) or 220 in first_tokens:
+        raise ValueError("Preparation and Decode prompts must have distinct first tokens")
     short = [220] + a[1:args.short_context]
     args.output.mkdir(parents=True, exist_ok=False)
     config = {**vars(args), "output": str(args.output), "prompts": str(args.prompts),
@@ -116,7 +122,7 @@ async def run(args):
             if counter(initial, key) != 0:
                 raise RuntimeError(f"Server is not verified cold: {key}")
         first_a_ids = None
-        for name, prompt in (("prepare_a", a), ("pressure_b", b)):
+        for name, prompt in setup:
             print(name, flush=True)
             result = await stream_request(client, long_args, prompt)
             save(args.output / f"{name}.json", result)
@@ -232,8 +238,9 @@ def main():
     p.add_argument("--base-url", default="http://localhost:18000")
     p.add_argument("--model", default="Qwen/Qwen3-8B")
     p.add_argument("--backend", choices=("native", "lmcache"), default="native")
-    p.add_argument("--prompts", type=Path, required=True)
-    p.add_argument("--short-context", type=int, default=1024)
+    p.add_argument("--prompts", type=Path, required=True,
+                   help="JSON with A and B prompts and an optional C pressure prompt")
+    p.add_argument("--short-context", type=int, default=1024, help="Context length of the background Decode request")
     p.add_argument("--short-output", type=int, default=1024)
     p.add_argument("--long-output", type=int, default=16)
     p.add_argument("--long-mode", choices=("reload", "recompute"), default="reload",
