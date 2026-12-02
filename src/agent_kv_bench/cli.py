@@ -42,6 +42,30 @@ def token_sequence(tokenizer, count, seed):
     return ids[:count]
 
 
+def prepare_workload(args, tokenizer):
+    """Build all initial contexts and tool returns before receiving any streams."""
+    shared = token_sequence(tokenizer, args.shared_tokens, args.seed)
+    prompts = [shared + token_sequence(tokenizer, args.context_tokens, f"{args.seed}:agent:{index}")
+               for index in range(args.concurrency)]
+    tools = [[token_sequence(tokenizer, args.tool_tokens, f"{args.seed}:tool:{index}:{turn}")
+              for turn in range(args.turns - 1)] for index in range(args.concurrency)]
+    return prompts, tools
+
+
+def prepare_request(args, prompt):
+    """Serialize outside the event loop before measuring request latency."""
+    payload = {"model": args.model, "prompt": prompt, "max_tokens": args.output_tokens,
+               "temperature": 0, "ignore_eos": True, "stream": True,
+               "stream_options": {"include_usage": True}, "return_token_ids": True}
+    digest = hashlib.sha256(json.dumps(prompt).encode()).hexdigest()
+    body = json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+    return body, digest
+
+
+def extend_prompt(prompt, output_ids, tool_ids):
+    return prompt + output_ids + tool_ids
+
+
 async def metrics(client, base_url, path):
     try:
         response = await client.get(f"{base_url}/metrics")
@@ -52,15 +76,16 @@ async def metrics(client, base_url, path):
         return f"{type(exc).__name__}: {exc}"
 
 
-async def stream_request(client, args, prompt):
-    payload = {"model": args.model, "prompt": prompt, "max_tokens": args.output_tokens,
-               "temperature": 0, "ignore_eos": True, "stream": True,
-               "stream_options": {"include_usage": True}, "return_token_ids": True}
+async def stream_request(client, args, prompt, prepared_body=None):
+    if prepared_body is None:
+        prepared_body, _ = await asyncio.to_thread(prepare_request, args, prompt)
+    started_wall = time.time()
     start = time.perf_counter()
     chunks, timestamps, token_events, output_ids = [], [], [], []
     usage, finish_reason = None, None
     done = False
-    async with client.stream("POST", f"{args.base_url}/v1/completions", json=payload) as response:
+    async with client.stream("POST", f"{args.base_url}/v1/completions", content=prepared_body,
+                             headers={"Content-Type": "application/json"}) as response:
         response.raise_for_status()
         async for line in response.aiter_lines():
             if not line.startswith("data:"):
@@ -71,8 +96,8 @@ async def stream_request(client, args, prompt):
                 break
             if not data:
                 continue
-            event = json.loads(data)
             arrival = time.perf_counter() - start
+            event = json.loads(data)
             if event.get("error"):
                 raise RuntimeError(str(event["error"]))
             if event.get("usage") is not None:
@@ -99,7 +124,8 @@ async def stream_request(client, args, prompt):
             raise RuntimeError("Streamed token IDs do not match server completion usage")
     one_token_per_event = all(len(event["token_ids"]) == 1 for event in token_events)
     token_arrivals = [event["arrival_seconds"] for event in token_events]
-    return {"text": "".join(chunks), "chunk_arrival_seconds": timestamps,
+    return {"text": "".join(chunks), "started_unix_seconds": started_wall,
+            "chunk_arrival_seconds": timestamps,
             "output_token_ids": output_ids, "token_events": token_events,
             "one_token_per_event": one_token_per_event,
             "token_inter_arrival_seconds": ([b - a for a, b in zip(token_arrivals, token_arrivals[1:])]
@@ -120,36 +146,45 @@ async def run(args, tokenizer):
     records_path = args.output / "requests.jsonl"
     records_path.touch(exist_ok=False)
 
-    def save_record(record):
+    def save_record_sync(record):
         # Persist completed requests immediately so an interrupted run retains evidence.
         with records_path.open("a", encoding="utf-8") as output:
             output.write(json.dumps(record, ensure_ascii=False) + "\n")
-        records.append(record)
+    save_lock = asyncio.Lock()
+    async def save_record(record):
+        async with save_lock:
+            await asyncio.to_thread(save_record_sync, record)
+            records.append(record)
 
-    shared = token_sequence(tokenizer, args.shared_tokens, args.seed)
+    prompts, tool_results = await asyncio.to_thread(prepare_workload, args, tokenizer)
     async with httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=30.0), trust_env=False) as client:
         before_error = await metrics(client, args.base_url, args.output / "metrics_before.prom")
         async def agent(index):
             await asyncio.sleep(index * args.stagger)
-            prompt = shared + token_sequence(tokenizer, args.context_tokens, f"{args.seed}:agent:{index}")
+            prompt = prompts[index]
             for turn in range(args.turns):
+                body, digest = await asyncio.to_thread(prepare_request, args, prompt)
                 record = {"agent": index, "turn": turn, "prompt_tokens": len(prompt),
-                          "prompt_sha256": hashlib.sha256(json.dumps(prompt).encode()).hexdigest(),
+                          "prompt_sha256": digest,
                           "started_unix_seconds": time.time()}
                 try:
-                    result = await stream_request(client, args, prompt)
-                    text = result.pop("text")
+                    result = await stream_request(client, args, prompt, prepared_body=body)
+                    result.pop("text")
                     output_ids = result["output_token_ids"]
                     record.update(result)
-                    record["retokenized_output_tokens"] = len(tokenizer.encode(text, add_special_tokens=False))
+                    usage = record.get("usage") or {}
+                    if usage.get("completion_tokens") != args.output_tokens or record.get("finish_reason") != "length":
+                        record["error"] = "Server did not confirm the requested output length and length finish reason"
                 except Exception as exc:
                     record["error"] = f"{type(exc).__name__}: {exc}"
-                    save_record(record)
+                    await save_record(record)
                     break
-                save_record(record)
+                await save_record(record)
+                if "error" in record:
+                    break
                 if turn + 1 < args.turns:
                     await asyncio.sleep(args.tool_wait)
-                    prompt += output_ids + token_sequence(tokenizer, args.tool_tokens, f"{args.seed}:tool:{index}:{turn}")
+                    prompt = await asyncio.to_thread(extend_prompt, prompt, output_ids, tool_results[index][turn])
         await asyncio.gather(*(agent(index) for index in range(args.concurrency)))
         after_error = await metrics(client, args.base_url, args.output / "metrics_after.prom")
     summary = {"finished_unix_seconds": time.time(), "requests_recorded": len(records),
@@ -157,7 +192,7 @@ async def run(args, tokenizer):
                "metrics_before_error": before_error, "metrics_after_error": after_error}
     (args.output / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(json.dumps(summary, indent=2))
-    return 1 if summary["errors"] else 0
+    return 1 if summary["errors"] or before_error or after_error else 0
 
 
 def main():
