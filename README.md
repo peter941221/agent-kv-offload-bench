@@ -14,6 +14,7 @@ Native 和 LMCache 的初步验证、失败记录及 WSL 限制见 [卸载验证
 28K 初始上下文的探索性运行与限制见 [长上下文预实验](docs/long-context-preflight.md)。
 32K 缓存回填检查和输出一致性复核见 [回填门槛验证](docs/cache-gate.md)。
 自编长文本问答的冷算、热缓存和回填探针见 [质量探针记录](docs/quality-probe.md)。
+前缀缓存确定性和六轮上下文容量对照见 [一致性与容量检查](docs/consistency-capacity.md)。
 
 ```bash
 python -m venv .venv
