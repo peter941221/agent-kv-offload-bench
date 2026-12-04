@@ -11,6 +11,7 @@ dependencies = ["httpx>=0.27,<1", "transformers>=4.45,<6"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<10"]
+viz = ["matplotlib>=3.9", "numpy>=1.26"]
 
 [project.scripts]
 agent-kv-bench = "agent_kv_bench.cli:main"
@@ -20,3 +21,7 @@ agent-kv-trace = "agent_kv_bench.trace:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = [".", "src"]
+testpaths = ["tests"]
