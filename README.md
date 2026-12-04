@@ -16,6 +16,7 @@ Native 和 LMCache 的初步验证、失败记录及 WSL 限制见 [卸载验证
 自编长文本问答的冷算、热缓存和回填探针见 [质量探针记录](docs/quality-probe.md)。
 前缀缓存确定性和六轮上下文容量对照见 [一致性与容量检查](docs/consistency-capacity.md)。
 WSL 上 Native 回填与短 Decode 的追踪预实验见 [重叠实验记录](docs/overlap-wsl.md)。
+WSL 上启用页锁定后的功能验证、Native 失败及对照见 [页锁定实验记录](docs/wsl-pinned-memory.md)。
 3–4 个闭环客户端的容量与排队探索见 [多 Agent 预实验](docs/multi-agent-explore.md)。
 相同输入下 GPU 重算和 Native 卸载的结果见 [固定输入对照](docs/fixed-input-comparison.md)。
 
