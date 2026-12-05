@@ -1,7 +1,9 @@
 """Generate hardcore systems-engineering JetBrains Mono figures for the blog."""
 
+import argparse
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import matplotlib as mpl
@@ -38,6 +40,7 @@ def configure_style():
         "axes.spines.top": False,
         "axes.spines.right": False,
         "svg.fonttype": "path",
+        "svg.hashsalt": "agent-kv-offload-bench",
     })
 
 
@@ -54,19 +57,20 @@ def add_footer(fig, source_text):
 
 
 def save_figure(fig, out_dir, stem):
-    for ext in ("png", "svg"):
-        fig.savefig(out_dir / f"{stem}.{ext}", dpi=300 if ext == "png" else None)
+    fig.savefig(out_dir / f"{stem}.png", dpi=300)
+    svg = out_dir / f"{stem}.svg"
+    fig.savefig(svg, metadata={"Date": None})
+    lines = svg.read_text(encoding="utf-8").splitlines()
+    svg.write_text("\n".join(line.rstrip() for line in lines) + "\n", encoding="utf-8", newline="\n")
     plt.close(fig)
 
 
-def extract_swimlane(sqlite_path, win_lo=-25.0, win_hi=315.0):
+def extract_swimlane(cursor, win_lo=-25.0, win_hi=315.0):
     """Extract Host API, H2D memcpy, and compute kernel bursts from Nsight SQLite."""
-    con = sqlite3.connect(sqlite_path)
-    cur = con.cursor()
-    hs, he, _ = cur.execute(
+    hs, he, _ = cursor.execute(
         "SELECT start, end, streamId FROM CUPTI_ACTIVITY_KIND_MEMCPY WHERE copyKind=1 ORDER BY bytes DESC LIMIT 1"
     ).fetchone()
-    api = cur.execute(
+    api = cursor.execute(
         """
         SELECT (r.start - ?) / 1e6, (r.end - ?) / 1e6
         FROM CUPTI_ACTIVITY_KIND_MEMCPY m
@@ -76,7 +80,7 @@ def extract_swimlane(sqlite_path, win_lo=-25.0, win_hi=315.0):
         """,
         (hs, hs),
     ).fetchone()
-    ks = cur.execute(
+    ks = cursor.execute(
         """
         SELECT (k.start - ?) / 1e6, (k.end - ?) / 1e6, k.streamId
         FROM CUPTI_ACTIVITY_KIND_KERNEL k
@@ -100,21 +104,17 @@ def extract_swimlane(sqlite_path, win_lo=-25.0, win_hi=315.0):
     }
 
 
-def make_fig1(out_dir, root):
+def make_fig1(out_dir, data):
     """Fig 01: Real Nsight Systems swimlanes (Pageable 006 vs Pinned 022) + 4-path summary."""
-    sw_pg = extract_swimlane(root / "results/pinned-wsl-20261205-006/long-trace/nsys/overlap.sqlite")
-    sw_pin = extract_swimlane(root / "results/pinned-wsl-investigation-022/long-trace/nsys/overlap.sqlite")
-
-    p_bf16 = json.loads((root / "results/nsys-overlap-native-02/overlap-analysis.json").read_text(encoding="utf-8"))
-    p_fp8_pg = json.loads((root / "results/pinned-wsl-20261205-006/long-trace/overlap-analysis.json").read_text(encoding="utf-8"))
-    p_fp8_pin = json.loads((root / "results/pinned-wsl-investigation-022/long-trace/overlap-analysis.json").read_text(encoding="utf-8"))
-    pcie = json.loads((root / "results/pcie-wsl.json").read_text(encoding="utf-8"))
+    sw_pg = data["swimlanes"]["006"]
+    sw_pin = data["swimlanes"]["022"]
+    durations = data["copy_duration_ms"]
 
     fig = plt.figure(figsize=(12.0, 6.7))
     add_header(
         fig,
         "01 / NSIGHT SYSTEMS EXECUTION TRACE (CUDA CUPTI + RUNTIME)",
-        "H2D KV reload never contends with Decode; engine & driver serialize them",
+        "KV reload and model compute ran in separate windows in these traces",
         "Real Nsight SQLite timelines aligned to H2D start (t = 0 ms) | FP8 2.36 GB reload during active 32K Decode",
     )
 
@@ -131,7 +131,7 @@ def make_fig1(out_dir, root):
     ax_s.axhline(2.5, color=LINE, linewidth=1.0, zorder=1)
 
     def draw_seg(y, s, e, col, alpha=1.0):
-        w = max(e - s, 1.2)
+        w = e - s
         ax_s.broken_barh([(s, w)], (y - 0.25, 0.50), facecolors=col, edgecolors="none", alpha=alpha, zorder=3)
 
     # Pageable 006
@@ -141,9 +141,12 @@ def make_fig1(out_dir, root):
         draw_seg(3, cs, ce, INK, 0.90)
     ax_s.text(sw_pg["h2d"][1] + 4, 4.0, "279.2 ms (~8.5 GB/s)", va="center", fontsize=7.6, color=AMBER, fontweight="bold")
     ax_s.text(sw_pg["api"][1] + 4, 5.0, "279.4 ms host block", va="center", fontsize=7.5, color=SLATE)
-    ax_s.annotate("", xy=(280.8, 3.0), xytext=(0.0, 3.0),
+    copy_start, copy_end = sw_pg["h2d"]
+    ax_s.annotate("", xy=(copy_end, 3.0), xytext=(copy_start, 3.0),
                   arrowprops=dict(arrowstyle="<->", color=RED, lw=1.0), zorder=4)
-    ax_s.text(140.0, 3.16, "281.6 ms zero-compute GPU stall", ha="center", va="bottom", fontsize=7.5, color=RED, fontweight="bold")
+    ax_s.text((copy_start + copy_end) / 2, 3.16,
+              f"{copy_end - copy_start:.1f} ms H2D with no captured kernel overlap",
+              ha="center", va="bottom", fontsize=7.5, color=RED, fontweight="bold")
 
     # Pinned 022
     draw_seg(2, *sw_pin["api"], SLATE, 0.80)
@@ -178,10 +181,10 @@ def make_fig1(out_dir, root):
     # Bottom: 4-path duration summary + microbenchmark baseline
     ax_b = fig.add_axes([0.21, 0.14, 0.74, 0.19])
     paths = [
-        ("Pinned FP8 (022, alias)", p_fp8_pin["copies"][0]["duration_ms"], BLUE, "42.9 ms | ~55 GB/s | overlap 0.007 ms"),
+        ("Pinned FP8 (022, alias)", durations["022"], BLUE, "42.9 ms | ~55 GB/s | overlap 0.007 ms"),
         ("LMCache BF16 (125 kernels)", 61.23, TEAL, "61.2 ms | NVTX 63.4 ms | overlap 0.000 ms"),
-        ("Pageable FP8 (006)", p_fp8_pg["copies"][0]["duration_ms"], AMBER, "279.2 ms | ~8.5 GB/s | overlap 0.000 ms"),
-        ("Pageable BF16 (native-02)", p_bf16["copies"][0]["duration_ms"], RED, "920.4 ms | ~5.1 GB/s | overlap 0.000 ms"),
+        ("Pageable FP8 (006)", durations["006"], AMBER, "279.2 ms | ~8.5 GB/s | overlap 0.000 ms"),
+        ("Pageable BF16 (native-02)", durations["native-02"], RED, "920.4 ms | ~5.1 GB/s | overlap 0.000 ms"),
     ]
     yb = np.arange(len(paths))
     ax_b.barh(yb, [x[1] for x in paths], height=0.50, color=[x[2] for x in paths], zorder=3)
@@ -196,15 +199,15 @@ def make_fig1(out_dir, root):
     for idx, (_, v, c, note) in enumerate(paths):
         ax_b.text(v + 18, idx, note, va="center", fontsize=7.6, color=c if c in (RED, BLUE) else INK, fontweight="bold" if c in (RED, BLUE) else "normal")
 
-    slowdown_pct = (pcie["gemv_concurrent_slowdown_ratio"] - 1.0) * 100.0
+    slowdown_pct = (data["gemv_concurrent_slowdown_ratio"] - 1.0) * 100.0
     ax_b.set_title(
-        f"All 4 reload paths serialize  |  Pure hardware control (pcie-wsl.json): unserialized H2D+D2H slows FP16 GEMV by only {slowdown_pct:.1f}%",
+        f"Four captured paths  |  Microbenchmark: co-submitted H2D+D2H increased GEMV time per operation by {slowdown_pct:.1f}%",
         loc="left", fontsize=8.2, fontweight="bold", color=SLATE, pad=5,
     )
 
     add_footer(
         fig,
-        "source: results/pinned-wsl-20261205-006, results/pinned-wsl-investigation-022, results/nsys-overlap-native-02, results/nsys-overlap-lmcache-01, results/pcie-wsl.json",
+        "source: overlap-wsl.md, wsl-pinned-memory.md, pcie-microbenchmark.md | plot data: trace-data.json",
     )
     save_figure(fig, out_dir, "fig1_nsys_serialization")
 
@@ -219,24 +222,23 @@ def load_aligned_itl(probe_dir):
     long_start = long_req["started_unix_seconds"]
     itls = [v * 1000.0 for v in short["token_inter_arrival_seconds"]]
     anchor = next(i for i, t in enumerate(arrivals[1:]) if t >= long_start)
-    rel_x = np.arange(len(itls)) - anchor
-    return rel_x, np.array(itls)
+    return {"anchor": anchor, "intervals_ms": itls}
 
 
-def make_fig2(out_dir, root):
+def make_fig2(out_dir, data):
     """Fig 02: Oscilloscope-clean Decode ITL traces with baseline reference & anomaly markers."""
     cases = [
-        ("Pinned Reload (022, WSL alias)", root / "results/pinned-wsl-investigation-022/long-trace/probe", BLUE, "req: 0.380 s  |  spikes(>30ms): 1  |  p99: 19.4 ms"),
-        ("Pageable Reload (006, default)", root / "results/pinned-wsl-20261205-006/long-trace/probe", AMBER, "req: 0.649 s  |  spikes(>30ms): 1  |  p99: 20.7 ms"),
-        ("Recompute Prefill (024, chunk=4096)", root / "results/pinned-wsl-investigation-024/long-trace/probe", RED, "req: 4.204 s  |  spikes(>30ms): 8  |  p99: 419.1 ms"),
+        ("022", "Pinned Reload (WSL alias)", BLUE, "req: 0.380 s  |  spikes(>30ms): 1  |  p99: 19.4 ms"),
+        ("006", "Pageable Reload (default)", AMBER, "req: 0.649 s  |  spikes(>30ms): 1  |  p99: 20.7 ms"),
+        ("024", "Recompute Prefill (chunk=4096)", RED, "req: 4.204 s  |  spikes(>30ms): 8  |  p99: 419.1 ms"),
     ]
 
     fig = plt.figure(figsize=(11.8, 7.0))
     add_header(
         fig,
         "02 / CONCURRENT DECODE IMPACT (DUAL-32K FP8)",
-        "One 43 ms Pinned stall vs. eight 291-658 ms Chunked-Prefill freezes",
-        "Active 32K Decode inter-token latency (ITL, ms) aligned to 2nd 32K request arrival (t = 0) | Markers highlight ITL > 30 ms",
+        "One 56 ms token gap during pinned reload vs. eight 291-658 ms gaps during recompute",
+        "Active 32K Decode inter-token latency (ITL, ms) aligned to the client start of the 2nd request | Markers show ITL > 30 ms",
     )
 
     axes = [
@@ -245,8 +247,10 @@ def make_fig2(out_dir, root):
         fig.add_axes([0.085, 0.135, 0.865, 0.155]),
     ]
 
-    for idx, (ax, (title, pdir, color, badge)) in enumerate(zip(axes, cases)):
-        rel_x, itls = load_aligned_itl(pdir)
+    for idx, (ax, (run, title, color, badge)) in enumerate(zip(axes, cases)):
+        series = data["decode"][run]
+        itls = np.array(series["intervals_ms"])
+        rel_x = np.arange(len(itls)) - series["anchor"]
         mask = (rel_x >= -15) & (rel_x <= 55)
         x = rel_x[mask]
         y = itls[mask]
@@ -277,25 +281,25 @@ def make_fig2(out_dir, root):
             ax.annotate(f"single spike {y[pk]:.1f} ms", xy=(x[pk], y[pk]), xytext=(x[pk] + 4, 210),
                         fontsize=7.8, color=color, fontweight="bold",
                         arrowprops=dict(arrowstyle="-", color=color, lw=0.8))
-            ax.text(0.8, 560, "2nd 32K req enters (t = 0)", fontsize=7.5, color=MUTED)
+            ax.text(0.8, 560, "2nd 32K req starts (index 0)", fontsize=7.5, color=MUTED)
             ax.text(-14.2, 55, "baseline p50 ~13 ms", fontsize=7.2, color=MUTED)
         elif idx == 1:
             ax.annotate(f"single cliff {y[pk]:.1f} ms", xy=(x[pk], y[pk]), xytext=(x[pk] + 4, 410),
                         fontsize=7.8, color=color, fontweight="bold",
                         arrowprops=dict(arrowstyle="-", color=color, lw=0.8))
         else:
-            ax.annotate(f"chunk 7 peak {y[pk]:.1f} ms\n(291 -> 658 ms ramp, ~3.94 s frozen)",
+            ax.annotate(f"peak gap {y[pk]:.1f} ms\n(eight consecutive gaps over 30 ms)",
                         xy=(x[pk], y[pk]), xytext=(14, 380),
                         fontsize=7.8, color=color, fontweight="bold",
                         arrowprops=dict(arrowstyle="-", color=color, lw=0.8),
                         linespacing=1.35)
 
     axes[1].set_ylabel("Decode ITL (ms)", fontsize=8.4, color=SLATE, labelpad=8)
-    axes[2].set_xlabel("Token index relative to 2nd 32K request arrival", fontsize=8.4, color=SLATE, labelpad=6)
+    axes[2].set_xlabel("Token index relative to 2nd 32K client request start", fontsize=8.4, color=SLATE, labelpad=6)
 
     add_footer(
         fig,
-        "source: results/pinned-wsl-investigation-022, results/pinned-wsl-20261205-006, results/pinned-wsl-investigation-024 (FP8 KV, max_num_batched_tokens=4096; 022/024 use async_alias)",
+        "source: wsl-pinned-memory.md | one run per path | 022 and 024 use async_alias | both reloads differed from cold output",
     )
     save_figure(fig, out_dir, "fig2_decode_itl_spikes")
 
@@ -306,7 +310,7 @@ def make_fig3(out_dir):
     add_header(
         fig,
         "03 / 3-4 AGENT CLOSED-LOOP REPLAY & PHASE BREAKDOWN",
-        "Pageable offload lost at N=4 via Queue + Prefill bloat; FP8 won at 2x concurrency",
+        "Pageable offload lost at N=4, and FP8 fit two running requests",
         "6-turn fixed-input replay (32K -> 35.8K) | 5.25 GiB GPU KV (BF16: 38,224 tok, FP8: 76,448 tok)",
     )
 
@@ -390,7 +394,7 @@ def make_fig3(out_dir):
     fig.add_artist(plt.Line2D([0.05, 0.95], [0.132, 0.132], color=LINE, linewidth=0.75, transform=fig.transFigure))
     fig.text(
         0.05, 0.086,
-        "MECHANISM: Decode time did not degrade under Native (4.05 s -> 3.92 s); Pageable overhead inflated Queue (+34%) and Prefill (+65%).\n"
+        "N=4: Decode averaged 4.05 s vs. 3.92 s, while Native had longer Queue (+34%) and Prefill (+65%). Running counts are sampled.\n"
         "CAPACITY CLIFF (exploratory N=4): Shrinking CPU pool from 16 GiB to 12 GiB dropped external hits from 406,720 to 0 (~350 s -> ~536 s).",
         fontsize=7.6, color=SLATE, linespacing=1.45,
     )
@@ -408,7 +412,7 @@ def make_fig4(out_dir):
     add_header(
         fig,
         "04 / CORRECTNESS, DETERMINISM & LOGPROB MICRO-DRIFT",
-        "Throughput without correctness: LMCache retrieval collapse & prefix tie-break flips",
+        "Throughput without correctness: LMCache revisit accuracy & prefix output drift",
         "Left: LongBench v2 (n=6, 24K-32K tok, greedy A-D) | Top-right: logprob drift on GPU-only tok #2 | Bottom-right: 32K gate",
     )
 
@@ -470,7 +474,7 @@ def make_fig4(out_dir):
 
     rows = [
         ("Configuration", "Path", "Exact", "Observation"),
-        ("GPU-only (default)", "GPU hit", "FAIL", "Logprob micro-drift flips tok #2"),
+        ("GPU-only (default)", "GPU hit", "FAIL", "Different token #2 on cache hit"),
         ("Native (default)", "CPU load", "FAIL", "Pageable & Pinned diverge"),
         ("GPU-only (no APC)", "Recomp.", "PASS", "3/3 identical responses"),
         ("GPU-only (BatchInv)", "GPU hit", "PASS", "3/3 match (VLLM_BATCH_INVARIANT=1)"),
@@ -499,13 +503,47 @@ def make_fig4(out_dir):
     save_figure(fig, out_dir, "fig4_quality_engineering_pitfalls")
 
 
+def export_trace_data(results_dir, data_path):
+    pageable = results_dir / "pinned-wsl-20261205-006" / "long-trace"
+    pinned = results_dir / "pinned-wsl-investigation-022" / "long-trace"
+    recompute = results_dir / "pinned-wsl-investigation-024" / "long-trace"
+    sources = {"006": pageable, "022": pinned}
+    swimlanes = {}
+    for run, source in sources.items():
+        database = source / "nsys" / "overlap.sqlite"
+        with closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)) as connection:
+            swimlanes[run] = extract_swimlane(connection.cursor())
+    copies = {**sources, "native-02": results_dir / "nsys-overlap-native-02"}
+    durations = {}
+    for run, source in copies.items():
+        analysis = json.loads((source / "overlap-analysis.json").read_text(encoding="utf-8"))
+        durations[run] = analysis["copies"][0]["duration_ms"]
+    pcie = json.loads((results_dir / "pcie-wsl.json").read_text(encoding="utf-8"))
+    data = {
+        "swimlanes": swimlanes,
+        "copy_duration_ms": durations,
+        "gemv_concurrent_slowdown_ratio": pcie["gemv_concurrent_slowdown_ratio"],
+        "decode": {run: load_aligned_itl(source / "probe")
+                   for run, source in {**sources, "024": recompute}.items()},
+    }
+    data_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--export-trace-data", type=Path, metavar="RESULTS_DIR",
+                        help="refresh the bundled plot data from the original capture tree")
+    args = parser.parse_args()
     configure_style()
     root = Path(__file__).resolve().parent.parent
     out_dir = root / "docs" / "figures"
     out_dir.mkdir(parents=True, exist_ok=True)
-    make_fig1(out_dir, root)
-    make_fig2(out_dir, root)
+    data_path = out_dir / "trace-data.json"
+    if args.export_trace_data is not None:
+        export_trace_data(args.export_trace_data, data_path)
+    data = json.loads(data_path.read_text(encoding="utf-8"))
+    make_fig1(out_dir, data)
+    make_fig2(out_dir, data)
     make_fig3(out_dir)
     make_fig4(out_dir)
     print(f"Generated 4 upgraded charts in {out_dir}")
