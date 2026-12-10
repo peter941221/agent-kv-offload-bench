@@ -549,89 +549,203 @@ def export_part2(results_dir):
                                           if row["arm"] != "reference"}}
 
 
+# The editorial style is scoped to Part 2 so Figures 01–04 remain unchanged.
+EDITORIAL_BG = "#FAFAF8"
+BASELINE = "#334155"
+ORANGE = "#EA580C"
+MONO = "DejaVu Sans Mono"
+
+
+def editorial_header(fig, kicker, title, subtitle):
+    fig.patch.set_facecolor(EDITORIAL_BG)
+    fig.text(.05, .955, kicker, fontfamily=MONO, fontsize=9, fontweight="bold", color=TEAL, va="top")
+    fig.text(.05, .897, title, fontfamily="DejaVu Sans", fontsize=19, fontweight="bold", color=INK, va="top")
+    fig.text(.05, .839, subtitle, fontfamily="DejaVu Sans", fontsize=11, color=SLATE, va="top")
+
+
+def editorial_footer(fig, lines):
+    fig.add_artist(plt.Line2D([.05, .95], [.075, .075], color=LINE, linewidth=.8, transform=fig.transFigure))
+    fig.text(.05, .058, lines, fontfamily="DejaVu Sans", fontsize=8.4, color=SLATE, va="top", linespacing=1.35)
+
+
+def editorial_axes(ax):
+    ax.set_facecolor("white")
+    for spine in ax.spines.values():
+        spine.set_visible(True)
+        spine.set_color(LINE)
+        spine.set_linewidth(.7)
+    ax.tick_params(colors=SLATE, labelsize=9, length=0, pad=5)
+    ax.set_axisbelow(True)
+
+
 def make_fig5(out_dir, data):
-    fig = plt.figure(figsize=(10, 6.4))
-    add_header(fig, "FIGURE 05 / MATCHED BUILD", "Native FP8 copies overlap compute in eager mode",
-               "RTX 5090 / WSL 2  |  #61054  |  2.36 GB H2D  |  one capture per mode")
+    fig = plt.figure(figsize=(12.8, 8))
+    editorial_header(fig, "FIGURE 05 · MATCHED BUILD", "Copies and compute overlap, even without CUDA Graph",
+                     "RTX 5090 / WSL 2  |  #61054  |  2.36 GB H2D  |  one capture per mode")
     traces = data["overlap"]
     earliest_call = min(row["lanes"]["host"][0][0] for row in traces.values())
     for i, (key, title) in enumerate((("eager", "Eager"), ("graph", "CUDA Graph"))):
         row = traces[key]
-        ax = fig.add_axes([0.20, 0.59-i*0.24, 0.73, 0.17])
-        for y, name, color in ((3, "host", SLATE), (2, "copy", BLUE), (1, "graphs", AMBER),
-                               (0, "kernels", TEAL)):
+        ax = fig.add_axes([.18, .605-i*.217, .76, .135])
+        editorial_axes(ax)
+        copy_end = row["lanes"]["copy"][0][1]
+        ax.axvspan(0, copy_end, color=BLUE if key == "eager" else TEAL, alpha=.09, zorder=0)
+        for y, name, color in ((3, "host", BASELINE), (2, "copy", BLUE),
+                               (1, "graphs", ORANGE), (0, "kernels", TEAL)):
             ax.broken_barh([(lo, hi-lo) for lo, hi in row["lanes"][name]],
-                           (y-0.3, 0.6), facecolors=color)
-        label = f'{title}   |   {row["kernel_overlap_ms"]:.2f} ms individual kernel overlap'
-        if key == "graph":
-            label += f'   |   {row["graph_overlap_ms"]:.2f} ms graph interval overlap'
-        ax.set(title=label, yticks=[0,1,2,3], yticklabels=["GPU kernels","GPU graph","H2D","Host API"],
-               xlim=(min(-8, earliest_call - 1), 55), ylim=(-0.5,3.5))
-        ax.tick_params(labelsize=7)
-        ax.title.set_fontsize(9)
+                           (y-.24, .48), facecolors=color, zorder=3)
+        overlap = (f'{row["kernel_overlap_ms"]:.2f} ms individual kernel overlap' if key == "eager"
+                   else f'{row["graph_overlap_ms"]:.2f} ms graph interval overlap  ·  '
+                        f'{row["kernel_overlap_ms"]:.2f} ms individual kernel overlap')
+        ax.set_title(f"{title}   |   {overlap}", loc="left", fontsize=10.5,
+                     fontweight="bold", color=INK, pad=7)
+        ax.text(4, 1 if key == "eager" else 3,
+                f'{row["kernel_overlap_ms"]:.2f} ms kernel overlap' if key == "eager"
+                else f'{row["graph_overlap_ms"]:.2f} ms graph overlap',
+                fontsize=8.5, fontweight="bold", color=TEAL if key == "eager" else ORANGE,
+                va="center")
+        ax.set(yticks=[0, 1, 2, 3], yticklabels=["GPU kernels", "GPU graph", "H2D", "Host API"],
+               xlim=(min(-8, earliest_call-1), 55), ylim=(-.5, 3.5))
+        ax.grid(axis="x", color=GRID, linewidth=.8)
         if i == 0:
             ax.tick_params(labelbottom=False)
         else:
-            ax.set_xlabel("ms from H2D start", fontsize=7)
-        ax.grid(axis="x", alpha=0.2)
-    ax = fig.add_axes([0.20, 0.12, 0.73, 0.15])
-    for y, (key, color) in enumerate((("eager", TEAL), ("graph", BLUE))):
+            ax.set_xlabel("Time relative to H2D start (ms)", fontsize=9, color=SLATE, labelpad=4)
+
+    ax = fig.add_axes([.18, .139, .76, .16])
+    editorial_axes(ax)
+    ax.set_title("Client intervals: solo ITL and observed event gaps", loc="left", fontsize=10.5,
+                 fontweight="bold", color=INK, pad=8)
+    for y, (key, color) in enumerate((("graph", BLUE), ("eager", TEAL))):
         row = traces[key]
-        ax.scatter([*row["baseline_p50_ms"], row["event_gap"]["p99_ms"],
-                    row["event_gap"]["max_ms"]], [y]*4, color=color, s=[20,20,38,65])
-    ax.set(yticks=[0,1], yticklabels=["Eager","CUDA Graph"], xlim=(0, 92), ylim=(-0.2, 1.2),
-           xlabel="Client interval (ms)   |   small: solo ITL p50   medium: event p99   large: event max")
-    ax.tick_params(labelsize=8)
-    ax.xaxis.label.set_fontsize(7)
-    add_footer(fig, "CUDA Graph had one two-token event. Graph intervals may include idle gaps.")
+        baselines = row["baseline_p50_ms"]
+        p99, maximum = row["event_gap"]["p99_ms"], row["event_gap"]["max_ms"]
+        ax.plot([min(baselines), maximum], [y, y], color=LINE, lw=1.6, zorder=1)
+        ax.scatter(baselines, [y, y], marker="o", s=34, color=color, zorder=3)
+        ax.scatter([p99], [y], marker="D", s=35, color=ORANGE, zorder=4)
+        ax.scatter([maximum], [y], marker="s", s=40, color=BASELINE, zorder=4)
+        # Two independent baseline measurements are close together: list both above the marker.
+        ax.annotate(' / '.join(f'{v:.1f}' for v in baselines) + ' ms', (np.mean(baselines), y),
+                    xytext=(-5, 12), textcoords="offset points", ha="right", fontsize=8.5,
+                    fontfamily=MONO, color=color)
+        ax.annotate(f'{p99:.1f} ms', (p99, y), xytext=(-5, 12), textcoords="offset points",
+                    ha="right", fontsize=8.5, fontfamily=MONO, color=ORANGE)
+        suffix = "  (2-token coalesced)" if key == "graph" else ""
+        ax.annotate(f'{maximum:.1f} ms{suffix}', (maximum, y),
+                    xytext=((-3 if key == "graph" else 4), 12), textcoords="offset points",
+                    ha="right" if key == "graph" else "left", fontsize=8.5, fontfamily=MONO, color=BASELINE)
+    ax.set(yticks=[0, 1], yticklabels=["CUDA Graph", "Eager"], xlim=(0, 92), ylim=(-.42, 1.55),
+           xlabel="Client interval (ms)    ● solo ITL p50 (two runs)    ◆ event p99    ■ event max")
+    ax.xaxis.label.set_fontsize(9)
+    ax.xaxis.label.set_color(SLATE)
+    ax.grid(axis="x", color=GRID, linewidth=.8)
+    editorial_footer(fig, "CUDA Graph had one two-token event. Graph intervals may include idle gaps.\n"
+                          "Solo p50 values are separate baselines; event gaps are not always per-token latencies.")
     save_figure(fig, out_dir, "fig5_eager_cuda_graph_overlap")
 
 
 def make_fig6(out_dir, data):
-    fig = plt.figure(figsize=(10, 5.0))
-    add_header(fig, "FIGURE 06 / CONCURRENCY", "Native matches GPU-only at two agents and reaches ~2.3x at four",
-               "Fixed six-turn replay  |  5.25 GiB GPU KV  |  Native 24 GiB CPU KV  |  two runs per arm")
-    ns = [2, 4, 6, 8]
-    for left, metric, title in ((0.09, "tokens_per_s", "Output tokens / s"),
-                                (0.56, "wall_s", "Wall time (s)")):
-        ax = fig.add_axes([left, 0.20, 0.37, 0.52])
-        for arm, name, color in (("gpu", "GPU-only", SLATE), ("pinned", "Pinned Native", TEAL)):
+    fig = plt.figure(figsize=(13.5, 6.8))
+    editorial_header(fig, "FIGURE 06 · CONCURRENCY", "Pinned Native pulls ahead when GPU KV is oversubscribed",
+                     "Fixed six-turn replay  |  5.25 GiB FP8 GPU KV  |  Native 24 GiB CPU KV  |  two runs per arm")
+    ns = np.array([2, 4, 6, 8])
+    for left, metric, title in ((.075, "tokens_per_s", "Output tokens / s"),
+                                (.565, "wall_s", "Wall time (s)")):
+        ax = fig.add_axes([left, .235, .37, .46])
+        editorial_axes(ax)
+        vals = {}
+        for arm, color in (("gpu", BASELINE), ("pinned", TEAL)):
             values = [[r[metric] for r in data["replays"].values()
                        if r["arm"] == arm and r["n"] == n] for n in ns]
-            ax.plot(ns, [np.mean(v) for v in values], "o-", color=color, label=name)
+            vals[arm] = np.array([np.mean(v) for v in values])
             for n, points in zip(ns, values):
-                ax.scatter([n]*len(points), points, facecolors="none", edgecolors=color, s=45)
-        ax.set(xticks=ns, xlabel="Concurrent agents", ylim=(0, None), title=title)
-        ax.grid(axis="y", alpha=0.2)
-        ax.legend(fontsize=8, frameon=False)
-    add_footer(fig, "Lines show two-run means. Open markers show individual replays. N=3 was not tested.")
+                ax.scatter([n-.04, n+.04], points, facecolors="white", edgecolors=color,
+                           alpha=.45, s=30, linewidth=.8, zorder=2)
+            ax.plot(ns, vals[arm], "o-", color=color, lw=2.4, ms=5, zorder=3)
+        ax.fill_between(ns[1:], vals["gpu"][1:], vals["pinned"][1:], color=TEAL, alpha=.13, zorder=1)
+        ax.axvline(3, color="#CBD5E1", linestyle="--", linewidth=1)
+        ax.set(xticks=ns, xlim=(1.65, 9.9), xlabel="Concurrent agents", title=title)
+        ax.title.set_fontsize(12)
+        ax.title.set_fontweight("bold")
+        ax.title.set_color(INK)
+        ax.title.set_position((0, 1.02))
+        ax.title.set_horizontalalignment("left")
+        ax.xaxis.label.set_color(SLATE)
+        ax.xaxis.label.set_fontsize(10)
+        ax.grid(axis="y", color=GRID, linewidth=.9)
+        ax.text(.01, 1.13, "GPU KV fits 2 agents", transform=ax.transAxes, fontsize=9, color=SLATE)
+        ax.text(.43, 1.13, "Oversubscribed: observed N ≥ 4", transform=ax.transAxes, fontsize=9, color=TEAL)
+        ax.text(8.15, vals["gpu"][-1], "GPU-only", color=BASELINE, fontsize=9, va="center")
+        ax.text(8.15, vals["pinned"][-1], "Pinned Native", color=TEAL, fontsize=9, va="center")
+        if metric == "tokens_per_s":
+            ax.set_ylim(0, 125)
+            for arm, idx, dy in (("gpu", 0, 8), ("pinned", 1, 7), ("pinned", 3, 7), ("gpu", 3, -12)):
+                ax.annotate(f'{vals[arm][idx]:.1f}', (ns[idx], vals[arm][idx]), xytext=(0,dy),
+                            textcoords="offset points", ha="center", fontsize=9, fontfamily=MONO,
+                            color=BASELINE if arm == "gpu" else TEAL)
+            badge = f'~{np.mean(vals["pinned"][1:] / vals["gpu"][1:]):.1f}× throughput'
+            ax.text(5.35, 68, badge, ha="center", color=TEAL, fontsize=11, fontweight="bold",
+                    bbox=dict(boxstyle="round,pad=.45", fc="#CCFBF1", ec="none"))
+        else:
+            ax.set_ylim(0, 330)
+            for arm, idx, dx, dy in (("gpu", 0, 0, 9), ("gpu", 1, 0, 9), ("pinned", 1, 0, -15),
+                                     ("gpu", 3, 0, 9), ("pinned", 3, 0, -15)):
+                ax.annotate(f'{vals[arm][idx]:.1f}s', (ns[idx], vals[arm][idx]), xytext=(dx,dy),
+                            textcoords="offset points", ha="center", fontsize=9, fontfamily=MONO,
+                            color=BASELINE if arm == "gpu" else TEAL)
+            reduction = (1 - vals["pinned"][-1] / vals["gpu"][-1]) * 100
+            ax.text(5.8, 215, f'-{reduction:.0f}% wall time', ha="center", color=TEAL, fontsize=11,
+                    fontweight="bold", bbox=dict(boxstyle="round,pad=.45", fc="#CCFBF1", ec="none"))
+    editorial_footer(fig, "Lines: two-run means; hollow points: individual replays. N=3 was not tested.\n"
+                          "At N=8, GPU-only vs Native outputs matched token-for-token in 30/48 requests in each pair.")
     save_figure(fig, out_dir, "fig6_agent_concurrency_crossover")
 
 
 def make_fig7(out_dir, data):
-    fig = plt.figure(figsize=(10, 5.3))
-    add_header(fig, "FIGURE 07 / CAPACITY × ADMISSION", "Write filtering did not restore reuse at 10 GiB",
-               "Eight agents  |  same trace and GPU capacity  |  one run per cell")
-    for i, row in enumerate(sorted((r for r in data["replays"].values() if r["arm"] == "policy"),
-                                   key=lambda r: (r["cpu_gib"], r["threshold"]))):
-        x, y = 0.06+(i%2)*0.46, 0.48-(i//2)*0.33
-        ax = fig.add_axes([x, y, 0.42, 0.28], facecolor=LANE_BG)
-        ax.set(xticks=[], yticks=[])
-        for spine in ax.spines.values():
-            spine.set_visible(False)
+    fig = plt.figure(figsize=(12.8, 8))
+    editorial_header(fig, "FIGURE 07 · CAPACITY × ADMISSION", "The CPU cache working-set cliff at eight agents",
+                     "Same trace and GPU capacity  |  one run per cell  |  wall time and external-hit tokens")
+    rows = sorted((r for r in data["replays"].values() if r["arm"] == "policy"),
+                  key=lambda r: (r["cpu_gib"], r["threshold"]))
+    reference = rows[0]["wall_s"]
+    regression = (rows[3]["wall_s"] / rows[2]["wall_s"] - 1) * 100
+    badges = [(RED, "#FEE2E2", "THRASHING · 0 EXTERNAL HITS"),
+              (AMBER, "#FEF3C7", "STILL 0 EXTERNAL HITS"),
+              (TEAL, "#CCFBF1", f'BEST · {reference/rows[2]["wall_s"]:.1f}× VS 10 GiB'),
+              (ORANGE, "#FFEDD5", f'REGRESSION · +{regression:.1f}%')]
+    for i, row in enumerate(rows):
+        x, y = .05+(i%2)*.46, .478-(i//2)*.305
+        color, tint, badge = badges[i]
+        ax = fig.add_axes([x, y, .44, .27])
+        editorial_axes(ax)
+        ax.set(xticks=[], yticks=[], xlim=(0, 1), ylim=(0, 1))
+        if i == 2:
+            for spine in ax.spines.values():
+                spine.set_color(TEAL)
+                spine.set_linewidth(1.2)
+        ax.add_patch(mpatches.Rectangle((0, .977), 1, .023, transform=ax.transAxes, color=color, linewidth=0))
+        ax.text(.035, .88, f'{row["cpu_gib"]} GiB  /  threshold={row["threshold"]}',
+                fontsize=10.5, fontweight="bold", color=INK, va="center")
+        ax.text(.965, .88, badge, ha="right", va="center", fontsize=8, fontweight="bold", color=color,
+                bbox=dict(boxstyle="round,pad=.35", fc=tint, ec="none"))
+        ax.text(.035, .61, f'{row["wall_s"]:.2f} s', fontfamily=MONO, fontsize=22,
+                fontweight="bold", color=color if i == 2 else INK, va="center")
+        ax.text(.965, .61, "WALL TIME", fontsize=9, color=MUTED, va="center", ha="right")
+        ax.add_patch(mpatches.Rectangle((.035, .455), .93, .055, color=GRID, lw=0))
+        ax.add_patch(mpatches.Rectangle((.035, .455), .93 * row["wall_s"] / reference, .055, color=color, lw=0))
         m = row["metrics"]
-        ax.text(.04,.82,f'{row["cpu_gib"]} GiB   /   store_threshold={row["threshold"]}',fontsize=9)
-        ax.text(.04,.53,f'{row["wall_s"]:.2f} s',fontsize=17,fontweight="bold",
-                color=TEAL if i==2 else INK)
-        ax.text(.04,.31,f'{m["external_hits"]["delta"]:,.0f} external-hit tokens',fontsize=9)
+        ax.text(.035, .32, f'{m["external_hits"]["delta"]:,.0f} external-hit tokens', fontsize=10.5,
+                fontfamily=MONO, fontweight="bold", color=color, va="center")
         def gb(key):
             value = m[key]["delta"]
             if value is not None:
                 return f"{value/1e9:.2f} GB"
             value = m[key]["after"]
             return f"{value/1e9:.2f} GB*" if value is not None else "unreported"
-        ax.text(.04,.12,f'D2H {gb("d2h_bytes")}   /   H2D {gb("h2d_bytes")}',fontsize=8)
-    add_footer(fig, "* Counter first exported during replay. At 24 GiB, threshold 2 increased wall time 25.4%.")
+        ax.text(.035, .13, f'D2H {gb("d2h_bytes")}   /   H2D {gb("h2d_bytes")}',
+                fontsize=9.5, fontfamily=MONO, color=SLATE, va="center")
+    editorial_footer(fig, "* Counter first exported during replay; initial value and measured delta are unknown. GB is decimal.\n"
+                          "At 24 GiB, threshold 2 increased wall time 25.4%. Best comparison: 10 GiB, threshold 0; one run per cell.")
     save_figure(fig, out_dir, "fig7_cpu_cache_policy_matrix")
 
 
@@ -679,9 +793,10 @@ def main():
     make_fig2(out_dir, data)
     make_fig3(out_dir)
     make_fig4(out_dir)
-    make_fig5(out_dir, data["part2"])
-    make_fig6(out_dir, data["part2"])
-    make_fig7(out_dir, data["part2"])
+    with mpl.rc_context({"font.family": "DejaVu Sans", "savefig.facecolor": EDITORIAL_BG}):
+        make_fig5(out_dir, data["part2"])
+        make_fig6(out_dir, data["part2"])
+        make_fig7(out_dir, data["part2"])
     print(f"Generated 7 charts in {out_dir}")
 
 
