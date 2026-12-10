@@ -1,4 +1,6 @@
-# When pinned KV offload pays off
+# When CPU KV Offloading Actually Beats GPU-Only: 2.3× Throughput, 113 GB of Thrashing, and a vLLM Fix
+
+[Read the illustrated Part 2 in the README](../README.md#part-2-when-pinned-kv-offload-pays-off) · [Part 1](../README.md#part-1-the-original-investigation)
 
 On an RTX 5090 under WSL 2, pinned Native FP8 offload matched GPU-only at two agents and delivered about 2.3 times the output throughput at four, six, and eight. At eight agents, the 24 GiB CPU pool finished a fixed six-turn replay in 123 s with unrestricted writes. Requiring a second store candidate increased that to 154 s. Each policy cell was measured once.
 

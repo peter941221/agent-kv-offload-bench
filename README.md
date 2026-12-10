@@ -1,6 +1,117 @@
 # agent-kv-offload-bench
 
-**Part 2:** [When pinned KV offload pays off](docs/part-2.md). The v0.2 follow-up covers LMCache MP correctness, a matched-build CUDA Graph control, and the two-to-eight-agent capacity sweep.
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
+[![GPU](https://img.shields.io/badge/GPU-RTX%205090-76B900?logo=nvidia&logoColor=white)](docs/part-2.md)
+[![Platform](https://img.shields.io/badge/Platform-WSL%202-2563EB)](docs/wsl-smoke.md)
+[![License](https://img.shields.io/badge/License-MIT-0D9488)](LICENSE)
+
+Single-GPU KV-cache offload, measured from transport and correctness to concurrent agent workloads.
+
+**Choose a chapter:** [Part 2 · When CPU KV offloading beats GPU-only](#part-2-when-pinned-kv-offload-pays-off) · [Part 1 · The original investigation](#part-1-the-original-investigation) · [Reproduce](#reproducing-the-experiments) · [Experiment logs](#detailed-experiment-logs)
+
+---
+
+<a id="part-2-when-pinned-kv-offload-pays-off"></a>
+## Part 2: When CPU KV Offloading Actually Beats GPU-Only: 2.3× Throughput, 113 GB of Thrashing, and a vLLM Fix
+
+On four concurrent agents, pageable BF16 Native offload took **36% longer** than GPU-only in Part 1. In a later FP8 experiment on the same RTX 5090, pinned Native delivered **about 2.3× the GPU-only output throughput** at four, six, and eight agents. Shrinking the CPU pool to 10 GiB then produced **113.17 GB of writes and zero external-hit tokens** in one run.
+
+The two experiments changed more than memory pinning: their builds, KV precision, pool configuration and execution settings differ. They show how much the regime can matter, not the isolated effect of one switch. [Part 1 paired BF16 runs](docs/fixed-input-comparison.md#four-clients-with-a-525-gib-gpu-cache) · [Part 2 configuration](docs/part-2.md)
+
+> **The short version**
+>
+> - **Correctness first:** patched Native BF16 and FP8 passed a 32K, 16-token exact-match gate with batch invariance enabled; LMCache MP's tested inline path also passed. [Details](#p2-correctness)
+> - **Overlap is not unique to CUDA Graph:** a matched-build eager capture showed **25.33 ms** of individually traced kernels overlapping H2D. [Details](#p2-overlap)
+> - **Capacity changes the outcome:** two agents were essentially tied; four, six and eight reached **~2.3× throughput** with 24 GiB pinned Native. Two runs per arm; N=3 was not tested. [Details](#p2-concurrency)
+> - **Check outputs as well as speed:** with batch invariance off for timing, only **30/48** N=8 outputs matched token-for-token in each GPU/Native pair. The 2×2 policy sweep was **one run per cell**. [Details](#p2-capacity)
+
+<a id="p2-correctness"></a>
+### 1. Fixing transport, then checking correctness
+
+In Part 1, forcing pinned memory on WSL 2 caused a CUDA illegal-address error on the first 32K store. The related [vLLM issue #61052](https://github.com/vllm-project/vllm/issues/61052) concerns batched copies on NVIDIA vGPU; see also [vLLM's WSL environment setting](https://docs.vllm.ai/en/stable/configuration/env_vars/). We tested [PR #61054](https://github.com/vllm-project/vllm/pull/61054), which translates registered host memory to the GPU-visible device pointer, against its exact base commit on this host. The baseline failed at its first store; the patched build completed the checks below. [WSL 2 verification and raw transfer figures](https://github.com/vllm-project/vllm/pull/61054#issuecomment-7581148514)
+
+| Configuration | Transport result | D2H / H2D (GB/s) | 32K gate: matching output tokens | LongBench v2 initial → revisit |
+| --- | --- | ---: | ---: | --- |
+| Base commit, BF16 | First D2H store failed: CUDA error 700 | — | Not completed | — |
+| #61054, BF16 | Pinned transfers completed | 38.25 / 54.42* | 16 / 16 | 3/6 → 3/6; all six choices unchanged |
+| #61054, FP8 KV | Pinned transfers completed | 34.05 / 50.88* | 16 / 16 | — |
+| LMCache 0.5.8 MP, BF16 | CUDA IPC: error 2; named SHM: error 700; engine-driven inline: passed | — | 16 / 16 | 3/6 → 3/6; all six choices unchanged |
+
+*Transfer rates come from vLLM's accumulated CUDA-event timings. For H2D, the counter first appeared on revisit; the initial value and measured delta are unknown. The gate compares the two 16-token greedy outputs in an A → B → A test, with `VLLM_BATCH_INVARIANT=1`. Six questions are a small consistency probe, not an accuracy benchmark.* [Gate methodology](docs/cache-gate.md) · [Floating-point nondeterminism and batch invariance](https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/)
+
+[LMCache 0.5.8](https://blog.lmcache.ai/en/2026/12/01/lmcache-v0-5-8-release/) uses a multiprocess architecture; our test used vLLM 0.34.0, BF16 and the [engine-driven](https://docs.lmcache.ai/mp/deployment.html) inline path. Both a seeded run and a fresh run without `PYTHONHASHSEED` recorded **27,775 external-hit tokens** and an LMCache loaded-chunk counter of **109** after revisit. That counter first appeared on revisit, so its measured delta is unknown. With the default BLAKE3 hash we did not observe hits dropping to zero in this test; an [earlier LMCache benchmark](https://blog.lmcache.ai/en/2026/05/12/benchmarking-lmcache-for-multi-turn-agentic-workloads-on-amd-mi300x/) discussed a different configuration and hash-seed requirement.
+
+<a id="p2-overlap"></a>
+### 2. A same-build control for copy and compute overlap
+
+With CUDA Graph enabled, a **2.36 GB** FP8 reload took **45.19 ms** while the correlated host `cuMemcpyBatchAsync` call took **5.26 ms**. The GPU graph activity intervals overlapped the H2D copy for **23.67 ms**; individually traced kernel intervals overlapped for **2.63 ms**.
+
+It was tempting to credit CUDA Graph for overlap. But a matched-build control with `--enforce-eager` still showed **25.33 ms** of individually traced kernels overlapping the copy, with a **5.32 ms** host call. Eager also changes compilation and warmup, so this establishes that overlap can occur without graph replay; it does not isolate every effect of graph mode. Graph activity intervals can include gaps between kernels and cannot be compared as continuous kernel execution. One capture per mode. [Experiment and setup](docs/part-2.md#reload-and-compute-overlap-without-cuda-graph)
+
+![Matched-build Eager and CUDA Graph GPU swimlanes and client intervals](docs/figures/fig5_eager_cuda_graph_overlap.png)
+
+| Path | 32K revisit | Background event gap p99 | Background event gap max |
+| --- | ---: | ---: | ---: |
+| Pinned FP8 · CUDA Graph | 0.338 s | 17.71 ms | 84.42 ms* |
+| Pinned FP8 · Eager | 0.353 s | 18.47 ms | 28.38 ms |
+| GPU-only recompute · CUDA Graph | 4.164 s | 415.49 ms | 674.09 ms |
+
+*One capture per path. The GPU-only comparison disabled prefix caching. CUDA Graph's pinned run included one two-token coalesced client event, so event gaps are not always individual inter-token latencies. Revisit outputs differed from their initial outputs in these timing captures.*
+
+<a id="p2-concurrency"></a>
+### 3. Where offloading beats GPU-only
+
+We replayed fixed six-turn inputs, **32,000 → 35,840 prompt tokens**, **256 output tokens**, and a **1 s** tool wait per turn, with a **250 ms** agent startup stagger. The setup used a **5.25 GiB FP8 GPU KV pool**, a **24 GiB Native CPU pool**, CUDA Graph and batch invariance **off**. Each N used GPU → Native → Native → GPU: two runs per arm. [Workload and configuration](docs/part-2.md#the-throughput-crossover) · [Per-run measurements](docs/figures/trace-data.json)
+
+- **N=2:** GPU-only **35.06 s** versus Native **35.34 s**; Native recorded zero external-hit tokens.
+- **N=4 / 6 / 8:** GPU-only averaged **141.20 / 211.83 / 282.38 s** and **43.52 / 43.51 / 43.52 output tok/s**. Native averaged **61.47 / 92.40 / 124.11 s** and **99.99 / 99.74 / 99.02 output tok/s**: approximately **2.3× throughput**.
+- **Output caveat:** N=3 was not tested. At N=8, GPU-only and Native matched token-for-token on **30/48 requests in each pair**. Timing gains do not replace task-level quality checks.
+
+![Pinned Native and GPU-only throughput and wall time at two through eight agents](docs/figures/fig6_agent_concurrency_crossover.png)
+
+| N | Mode | TTFT p50 / p95 (s) | Queue (s) | Prefill (s) | Decode (s) | External-hit tokens |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 2 | GPU-only | 0.26 / 5.47 | 0.20 | 0.87 | 3.85 | 0 |
+| 2 | Pinned Native | 0.25 / 5.58 | 0.20 | 0.89 | 3.88 | 0 |
+| 4 | GPU-only | 15.17 / 17.06 | 9.86 | 4.59 | 7.06 | 0 |
+| 4 | Pinned Native | 3.25 / 13.67 | 4.01 | 0.88 | 4.06 | 631,040 |
+| 6 | GPU-only | 26.75 / 29.00 | 20.57 | 4.58 | 7.11 | 0 |
+| 6 | Pinned Native | 7.25 / 22.14 | 8.74 | 0.87 | 4.12 | 946,560 |
+| 8 | GPU-only | 38.24 / 42.06 | 31.26 | 4.58 | 7.13 | 0 |
+| 8 | Pinned Native | 11.30 / 31.23 | 13.56 | 0.86 | 4.19 | 1,262,080 |
+
+*TTFT is time to first token; p50/p95 are the means of each run's percentile. Queue, prefill and decode are per-request server phase means averaged over the two runs; external-hit counts were identical across the two runs. At N=8, decode also fell from 7.13 s to 4.19 s. The phase metrics show where time changed; this replay did not isolate the cause of each change.*
+
+<a id="p2-capacity"></a>
+### 4. The 113 GB trap: working sets and write filtering
+
+At N=8 we ran a **2 × 2 capacity × admission** sweep, one run per cell. With **10 GiB** and `store_threshold=0`, Native wrote **113.17 GB** from GPU to CPU but recorded **zero external-hit tokens**, finishing in **283.02 s**. With `store_threshold=2`, it skipped **4,263** stores after warmup and still recorded zero external hits, finishing in **280.43 s**. This pattern is consistent with cache thrashing: writing entries that are evicted before reuse.
+
+With **24 GiB**, unrestricted stores finished in **123.17 s** with **1,262,080** external-hit tokens. Threshold 2 finished in **154.44 s**: **25.4% longer**, with **21.0% fewer external-hit tokens**. In this single-run matrix, filtering did not restore reuse at 10 GiB and coincided with worse reuse and wall time at 24 GiB. It does not prove the result for every workload.
+
+![Eight-agent CPU capacity and store-threshold scorecards](docs/figures/fig7_cpu_cache_policy_matrix.png)
+
+`store_threshold=2` requires a chunk to be offered for storage twice before it becomes eligible; it is not a refill-aware policy. Starred transfer counters in the figure first appeared during replay, so their initial values and measured deltas are unknown. GB is decimal. `CPU_CACHE_USAGE_PERC` is a gauge of slots held by active transfers, not a measure of all resident cache contents. [vLLM usage guide](https://docs.vllm.ai/en/stable/features/kv_offloading_usage/) · [CPU offloading specification](https://docs.vllm.ai/en/v0.32.0/api/vllm/v1/kv_offload/cpu/spec/) · [Matrix data](docs/figures/trace-data.json)
+
+These observations are consistent with the reuse-working-set perspective in [EfficientAgent](https://arxiv.org/abs/2609.33762) ([code](https://github.com/KunmingSHAO/efficientagent_release)). Its refill-aware policy was **not tested here**. For related work on sustained cache-pressure feedback in a different disaggregated serving setup, see [When Cache Pressure Becomes a Trap](https://arxiv.org/abs/2611.02543); this experiment did not test metastability.
+
+**Practical takeaway:** measure the host pool against your workload's concurrent reuse working set, verify the actual transfer path, and check outputs before relying on a speedup. [Part 2 reproduction commands](docs/part-2.md#reproduce-the-tools-and-figures) · [Part 1 investigation](#part-1-the-original-investigation)
+
+<details>
+<summary><strong>Part 2 references and artifacts</strong></summary>
+
+- **Repository and reproducibility:** [Part 2 notes](docs/part-2.md) · [bundled figure data](docs/figures/trace-data.json) · [figure generator](scripts/generate_blog_charts.py) · [cache gate](docs/cache-gate.md).
+- **vLLM upstream:** [Issue #61052](https://github.com/vllm-project/vllm/issues/61052) · [PR #61054](https://github.com/vllm-project/vllm/pull/61054) · [RTX 5090 / WSL 2 verification](https://github.com/vllm-project/vllm/pull/61054#issuecomment-7581148514) · [KV offloading usage](https://docs.vllm.ai/en/stable/features/kv_offloading_usage/) · [CPUOffloadingSpec](https://docs.vllm.ai/en/v0.32.0/api/vllm/v1/kv_offload/cpu/spec/) · [environment variables](https://docs.vllm.ai/en/stable/configuration/env_vars/).
+- **LMCache:** [v0.5.8 release](https://blog.lmcache.ai/en/2026/12/01/lmcache-v0-5-8-release/) · [MP deployment](https://docs.lmcache.ai/mp/deployment.html) · [May 2026 agentic benchmark](https://blog.lmcache.ai/en/2026/05/12/benchmarking-lmcache-for-multi-turn-agentic-workloads-on-amd-mi300x/).
+- **Research:** [EfficientAgent](https://arxiv.org/abs/2609.33762) ([code](https://github.com/KunmingSHAO/efficientagent_release)) · [When Cache Pressure Becomes a Trap](https://arxiv.org/abs/2611.02543) · [Defeating Nondeterminism in LLM Inference](https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/).
+
+</details>
+
+---
+
+## Part 1: The original investigation
+
+[Back to Part 2](#part-2-when-pinned-kv-offload-pays-off) · [Part 1 full writeup](#1-the-question) · [Reproduce](#reproducing-the-experiments)
 
 **Does CPU KV-cache offloading contend with decode on a single GPU?**  
 Reproducible benchmark harness, Nsight Systems traces, and engineering writeup on RTX 5090 + WSL 2 (`vLLM 0.33.0`, `Qwen/Qwen3-8B`).
@@ -180,7 +291,7 @@ Follow the [Experiment Protocol](docs/protocol.md) for controlled timing runs:
 
 ### Regenerate the figures
 
-The four figures rebuild from a fresh clone without a GPU. The first two use [bundled plot data](docs/figures/trace-data.json) extracted from the original Nsight exports and the client token timings. It contains relative timings and plotted measurements. [Trace notes](docs/wsl-pinned-memory.md#asynchronous-alias-trace-and-fp8-recompute-control)
+All seven figures rebuild from a fresh clone without a GPU. The first two and the three Part 2 figures use [bundled plot data](docs/figures/trace-data.json) extracted from the original Nsight exports and the client token timings. It contains relative timings and plotted measurements. [Trace notes](docs/wsl-pinned-memory.md#asynchronous-alias-trace-and-fp8-recompute-control)
 
 ```bash
 pip install -e '.[viz]'
