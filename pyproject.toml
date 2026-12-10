@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-kv-offload-bench"
-version = "0.1.0"
+version = "0.2.0"
 description = "Reproducible multi-agent KV-cache offload experiments"
 license = "MIT"
 requires-python = ">=3.10"

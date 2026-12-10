@@ -39,3 +39,19 @@ def test_lmcache_gate_never_passes_without_request_log_review():
     assert result["status"] == "needs_log_review"
     assert result["checks"]["request_specific_lmcache_retrieval_review"] is None
     assert assess(before, after, 800, False, backend="lmcache")["status"] == "not_verified"
+
+
+def test_mp_gate_requires_load_evidence_without_inventing_delta():
+    before, after = metrics(0, 0), metrics(16, 512)
+    metric = 'lmcache_mp_num_chunks_loaded_total{worker_id="1"}'
+    first = assess(before, after, 800, True, "lmcache-mp", "", f"{metric} 109")
+    assert first["status"] == "passed"
+    assert first["mp_chunks_after"] == 109
+    assert first["mp_chunks_delta"] is None
+
+    measured = assess(before, after, 800, True, "lmcache-mp", f"{metric} 2", f"{metric} 109")
+    assert measured["mp_chunks_delta"] == 107
+    for previous, current in ((8, 8), (9, 8)):
+        result = assess(before, after, 800, True, "lmcache-mp", f"{metric} {previous}", f"{metric} {current}")
+        assert result["status"] == "not_verified"
+    assert assess(before, after, 800, True, "lmcache-mp")["status"] == "not_verified"

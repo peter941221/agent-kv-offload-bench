@@ -503,6 +503,138 @@ def make_fig4(out_dir):
     save_figure(fig, out_dir, "fig4_quality_engineering_pitfalls")
 
 
+def export_part2(results_dir):
+    overlap = results_dir / "exp-002-cudagraph-001"
+    traces = {}
+    for label, arm in (("eager", "eager-pinned"), ("graph", "pinned")):
+        folder = overlap / arm
+        audit = json.loads((folder / "audit.json").read_text(encoding="utf-8"))
+        path = folder / "nsys" / "overlap.sqlite"
+        with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as db:
+            start, end, device, context, pid, correlation = db.execute(
+                "SELECT start,end,deviceId,contextId,globalPid,correlationId "
+                "FROM CUPTI_ACTIVITY_KIND_MEMCPY WHERE copyKind=1 ORDER BY bytes DESC LIMIT 1"
+            ).fetchone()
+            api = db.execute(
+                "SELECT a.start,a.end FROM CUPTI_ACTIVITY_KIND_RUNTIME a JOIN StringIds s "
+                "ON s.id=a.nameId WHERE a.correlationId=? AND (a.globalTid >> 24)=? "
+                "AND s.value='cuMemcpyBatchAsync'", (correlation, pid >> 24)
+            ).fetchone()
+            lanes = {"host": [[(t-start)/1e6 for t in api]], "copy": [[0, (end-start)/1e6]]}
+            for key, table in (("kernels", "KERNEL"), ("graphs", "GRAPH_TRACE")):
+                lanes[key] = []
+                if key == "graphs" and label == "eager":
+                    continue
+                ranges = db.execute(
+                    f"SELECT start,end FROM CUPTI_ACTIVITY_KIND_{table} "
+                    "WHERE deviceId=? AND contextId=? AND globalPid=? AND start<? AND end>? "
+                    "ORDER BY start", (device, context, pid, end+10_000_000, start-10_000_000)
+                )
+                for lo, hi in ranges:
+                    lo, hi = (lo-start)/1e6, (hi-start)/1e6
+                    if lanes[key] and lo <= lanes[key][-1][1]:
+                        lanes[key][-1][1] = max(hi, lanes[key][-1][1])
+                    else:
+                        lanes[key].append([lo, hi])
+        probe = json.loads((folder / "probe" / "summary.json").read_text(encoding="utf-8"))
+        traces[label] = {
+            "lanes": lanes, "kernel_overlap_ms": audit["kernel_overlap_ms"],
+            "graph_overlap_ms": audit["graph_gpu_overlap_ms"],
+            "event_gap": audit["event_gap"], "event_sizes": audit["event_sizes"],
+            "baseline_p50_ms": [1000*r["p50"] for r in probe["short_baseline_intervals"]],
+            "revisit_seconds": probe["long_elapsed_seconds"],
+        }
+    summary = json.loads((results_dir / "exp-003-001" / "summary.json").read_text(encoding="utf-8"))
+    return {"overlap": traces, "replays": {key: row for key, row in summary.items()
+                                          if row["arm"] != "reference"}}
+
+
+def make_fig5(out_dir, data):
+    fig = plt.figure(figsize=(10, 6.4))
+    add_header(fig, "FIGURE 05 / MATCHED BUILD", "Native FP8 copies overlap compute in eager mode",
+               "RTX 5090 / WSL 2  |  #61054  |  2.36 GB H2D  |  one capture per mode")
+    traces = data["overlap"]
+    earliest_call = min(row["lanes"]["host"][0][0] for row in traces.values())
+    for i, (key, title) in enumerate((("eager", "Eager"), ("graph", "CUDA Graph"))):
+        row = traces[key]
+        ax = fig.add_axes([0.20, 0.59-i*0.24, 0.73, 0.17])
+        for y, name, color in ((3, "host", SLATE), (2, "copy", BLUE), (1, "graphs", AMBER),
+                               (0, "kernels", TEAL)):
+            ax.broken_barh([(lo, hi-lo) for lo, hi in row["lanes"][name]],
+                           (y-0.3, 0.6), facecolors=color)
+        label = f'{title}   |   {row["kernel_overlap_ms"]:.2f} ms individual kernel overlap'
+        if key == "graph":
+            label += f'   |   {row["graph_overlap_ms"]:.2f} ms graph interval overlap'
+        ax.set(title=label, yticks=[0,1,2,3], yticklabels=["GPU kernels","GPU graph","H2D","Host API"],
+               xlim=(min(-8, earliest_call - 1), 55), ylim=(-0.5,3.5))
+        ax.tick_params(labelsize=7)
+        ax.title.set_fontsize(9)
+        if i == 0:
+            ax.tick_params(labelbottom=False)
+        else:
+            ax.set_xlabel("ms from H2D start", fontsize=7)
+        ax.grid(axis="x", alpha=0.2)
+    ax = fig.add_axes([0.20, 0.12, 0.73, 0.15])
+    for y, (key, color) in enumerate((("eager", TEAL), ("graph", BLUE))):
+        row = traces[key]
+        ax.scatter([*row["baseline_p50_ms"], row["event_gap"]["p99_ms"],
+                    row["event_gap"]["max_ms"]], [y]*4, color=color, s=[20,20,38,65])
+    ax.set(yticks=[0,1], yticklabels=["Eager","CUDA Graph"], xlim=(0, 92), ylim=(-0.2, 1.2),
+           xlabel="Client interval (ms)   |   small: solo ITL p50   medium: event p99   large: event max")
+    ax.tick_params(labelsize=8)
+    ax.xaxis.label.set_fontsize(7)
+    add_footer(fig, "CUDA Graph had one two-token event. Graph intervals may include idle gaps.")
+    save_figure(fig, out_dir, "fig5_eager_cuda_graph_overlap")
+
+
+def make_fig6(out_dir, data):
+    fig = plt.figure(figsize=(10, 5.0))
+    add_header(fig, "FIGURE 06 / CONCURRENCY", "Native matches GPU-only at two agents and reaches ~2.3x at four",
+               "Fixed six-turn replay  |  5.25 GiB GPU KV  |  Native 24 GiB CPU KV  |  two runs per arm")
+    ns = [2, 4, 6, 8]
+    for left, metric, title in ((0.09, "tokens_per_s", "Output tokens / s"),
+                                (0.56, "wall_s", "Wall time (s)")):
+        ax = fig.add_axes([left, 0.20, 0.37, 0.52])
+        for arm, name, color in (("gpu", "GPU-only", SLATE), ("pinned", "Pinned Native", TEAL)):
+            values = [[r[metric] for r in data["replays"].values()
+                       if r["arm"] == arm and r["n"] == n] for n in ns]
+            ax.plot(ns, [np.mean(v) for v in values], "o-", color=color, label=name)
+            for n, points in zip(ns, values):
+                ax.scatter([n]*len(points), points, facecolors="none", edgecolors=color, s=45)
+        ax.set(xticks=ns, xlabel="Concurrent agents", ylim=(0, None), title=title)
+        ax.grid(axis="y", alpha=0.2)
+        ax.legend(fontsize=8, frameon=False)
+    add_footer(fig, "Lines show two-run means. Open markers show individual replays. N=3 was not tested.")
+    save_figure(fig, out_dir, "fig6_agent_concurrency_crossover")
+
+
+def make_fig7(out_dir, data):
+    fig = plt.figure(figsize=(10, 5.3))
+    add_header(fig, "FIGURE 07 / CAPACITY × ADMISSION", "Write filtering did not restore reuse at 10 GiB",
+               "Eight agents  |  same trace and GPU capacity  |  one run per cell")
+    for i, row in enumerate(sorted((r for r in data["replays"].values() if r["arm"] == "policy"),
+                                   key=lambda r: (r["cpu_gib"], r["threshold"]))):
+        x, y = 0.06+(i%2)*0.46, 0.48-(i//2)*0.33
+        ax = fig.add_axes([x, y, 0.42, 0.28], facecolor=LANE_BG)
+        ax.set(xticks=[], yticks=[])
+        for spine in ax.spines.values():
+            spine.set_visible(False)
+        m = row["metrics"]
+        ax.text(.04,.82,f'{row["cpu_gib"]} GiB   /   store_threshold={row["threshold"]}',fontsize=9)
+        ax.text(.04,.53,f'{row["wall_s"]:.2f} s',fontsize=17,fontweight="bold",
+                color=TEAL if i==2 else INK)
+        ax.text(.04,.31,f'{m["external_hits"]["delta"]:,.0f} external-hit tokens',fontsize=9)
+        def gb(key):
+            value = m[key]["delta"]
+            if value is not None:
+                return f"{value/1e9:.2f} GB"
+            value = m[key]["after"]
+            return f"{value/1e9:.2f} GB*" if value is not None else "unreported"
+        ax.text(.04,.12,f'D2H {gb("d2h_bytes")}   /   H2D {gb("h2d_bytes")}',fontsize=8)
+    add_footer(fig, "* Counter first exported during replay. At 24 GiB, threshold 2 increased wall time 25.4%.")
+    save_figure(fig, out_dir, "fig7_cpu_cache_policy_matrix")
+
+
 def export_trace_data(results_dir, data_path):
     pageable = results_dir / "pinned-wsl-20261205-006" / "long-trace"
     pinned = results_dir / "pinned-wsl-investigation-022" / "long-trace"
@@ -525,6 +657,7 @@ def export_trace_data(results_dir, data_path):
         "gemv_concurrent_slowdown_ratio": pcie["gemv_concurrent_slowdown_ratio"],
         "decode": {run: load_aligned_itl(source / "probe")
                    for run, source in {**sources, "024": recompute}.items()},
+        "part2": export_part2(results_dir),
     }
     data_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
@@ -546,7 +679,10 @@ def main():
     make_fig2(out_dir, data)
     make_fig3(out_dir)
     make_fig4(out_dir)
-    print(f"Generated 4 upgraded charts in {out_dir}")
+    make_fig5(out_dir, data["part2"])
+    make_fig6(out_dir, data["part2"])
+    make_fig7(out_dir, data["part2"])
+    print(f"Generated 7 charts in {out_dir}")
 
 
 if __name__ == "__main__":

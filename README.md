@@ -1,5 +1,7 @@
 # agent-kv-offload-bench
 
+**Part 2:** [When pinned KV offload pays off](docs/part-2.md). The v0.2 follow-up covers LMCache MP correctness, a matched-build CUDA Graph control, and the two-to-eight-agent capacity sweep.
+
 **Does CPU KV-cache offloading contend with decode on a single GPU?**  
 Reproducible benchmark harness, Nsight Systems traces, and engineering writeup on RTX 5090 + WSL 2 (`vLLM 0.33.0`, `Qwen/Qwen3-8B`).
 
