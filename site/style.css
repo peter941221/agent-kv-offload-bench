@@ -166,16 +166,6 @@ h1 {
 .article figure img { display: block; width: 100%; height: auto; }
 .article figcaption { padding: 13px 13px 8px; color: #5d6874; font-size: 13px; line-height: 1.55; }
 
-.author-note {
-  margin: 70px 0 0;
-  padding: 24px 26px;
-  border-left: 3px solid var(--accent);
-  background: var(--accent-soft);
-}
-
-.author-note h2 { margin: 0 0 12px; padding: 0; border: 0; font-size: 25px; }
-.author-note p { margin: 0; color: #34434b; font-size: 15px; line-height: 1.7; }
-
 .sources { margin-top: 70px; }
 .sources > h2 { margin-top: 0; }
 .source-group { margin: 28px 0 0; }
