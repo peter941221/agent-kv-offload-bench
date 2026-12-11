@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f6f4ef">
+  <meta name="description" content="Last week, CPU KV-cache offloading made my RTX 5090 36% slower on four concurrent agents. This week, on the exact same GPU, it delivered 2.3× higher throughput—and then, in a capacity sweep, cutting the host pool to 10 GiB didn&#x27;t ">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="Part 2: When CPU KV Offloading Actually Beats GPU-Only: 2.3× Throughput, 113 GB of Thrashing, and a vLLM Fix">
+  <meta property="og:description" content="Last week, CPU KV-cache offloading made my RTX 5090 36% slower on four concurrent agents. This week, on the exact same GPU, it delivered 2.3× higher throughput—and then, in a capacity sweep, cutting the host pool to 10 GiB didn&#x27;t ">
+  <meta property="og:image" content="https://peter941221.github.io/agent-kv-offload-bench/assets/part2_linkedin_cover.png">
+  <title>Part 2: When CPU KV Offloading Actually Beats GPU-Only: 2.3× Throughput, 113 GB of Thrashing, and a vLLM Fix · Part 2</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="page-shell">
+    <nav class="topline" aria-label="Site navigation">
+      <a href="https://github.com/peter941221/agent-kv-offload-bench">GPU systems field notes</a>
+      <span>Part 02 · Single-GPU serving</span>
+    </nav>
+    <header class="hero">
+      <img class="hero-image" src="assets/part2_linkedin_cover.png" alt="Part 2: single-GPU multi-agent KV offload. Throughput crossover and CPU cache capacity results." fetchpriority="high">
+      <div class="hero-copy">
+        <p class="eyebrow">A systems field report</p>
+        <h1>Part 2: When CPU KV Offloading Actually Beats GPU-Only: 2.3× Throughput, 113 GB of Thrashing, and a vLLM Fix</h1>
+        <p class="dek">Last week, CPU KV-cache offloading made my RTX 5090 36% slower on four concurrent agents. This week, on the exact same GPU, it delivered 2.3× higher throughput—and then, in a capacity sweep, cutting the host pool to 10 GiB didn't yield half the speedup. It collapsed to zero, writing 113.17 GB to host RAM for zero external-hit tokens.</p>
+        <ul class="facts" aria-label="Benchmark setup">
+          <li>RTX 5090</li><li>WSL 2</li><li>Qwen3-8B</li><li>FP8 KV</li><li>5.25 GiB GPU pool</li><li>vLLM #61054</li>
+        </ul>
+      </div>
+    </header>
+    <div class="reading-layout">
+      <nav class="toc" aria-label="Contents">
+        <p class="toc-title">In this article</p>
+        <ol>
+          <li><a href="#section-1">Fixing the transport</a></li>
+          <li><a href="#section-2">The control experiment</a></li>
+          <li><a href="#section-3">The throughput crossover</a></li>
+          <li><a href="#section-4">The 113 GB trap</a></li>
+          <li><a href="#conclusion">What this changes</a></li>
+          <li><a href="#sources">Sources</a></li>
+        </ol>
+      </nav>
+      <main class="article">
+<p>It is tempting to summarize that swing as "just turn on pinned memory." That would be wrong. Part 1 and Part 2 span different vLLM builds, KV precisions (BF16 vs. FP8), CPU pool sizes, and execution settings, so they do not isolate the effect of memory pinning alone. Taken together, though, they give a closed-loop systems picture of single-GPU multi-agent KV offloading on an RTX 5090 (WSL 2, Qwen3-8B, FP8 KV, 5.25 GiB GPU pool): when the transport actually works, when host reload overlaps compute, where GPU memory oversubscription flips offloading from dead weight to a 2.3× win, and why an undersized CPU pool silently thrashes.</p>
+<h2 id="section-1">Fixing the transport—and proving the outputs didn't silently break</h2>
+<p>In Part 1, vLLM fell back to pageable copies on WSL 2 (<code>PIN_MEMORY=False</code>). Forcing pinned memory crashed on the very first 32K store with CUDA error 700, because virtualized host allocations in WSL 2 need GPU-visible device_pointer translation before being passed to <code>cuMemcpyBatchAsync</code>.</p>
+<p>Before benchmarking anything in Part 2, I tested upstream vLLM PR #61054 (which adds that device-pointer translation for registered host memory) against its exact base commit—isolating only the PR diff (exact commit SHAs are logged in the repo notes). The unpatched baseline crashed on the first D2H store. Patched #61054 ran cleanly at 38.25 GB/s D2H and 54.42 GB/s* H2D in BF16, and 34.05 GB/s D2H and 50.88 GB/s* H2D in FP8.</p>
+<p>Speed without correctness is useless, so both dtypes went through two functional gates under <code>VLLM_BATCH_INVARIANT=1</code>: a strict 32K A → B → A 16-token greedy exact-match check (both passed 16/16), and a six-question LongBench v2 revisit check in BF16 (held 3/6 → 3/6, with all six answers unchanged).</p>
+<p>I also re-tested LMCache 0.5.8 in its multiprocess (MP) mode on vLLM 0.34.0. After disabling VMM to preserve the fixed 5 GiB GPU pool, default CUDA IPC failed on cuIpcGetMemHandle (CUDA error 2) and pinned named shared memory hit CUDA error 700. Switching to engine-driven + inline transport bypassed both failures and passed the 16/16 exact-match gate as well as the 3/6 → 3/6 LongBench revisit, with positive measured chunk-load deltas across all six revisits (78, 81, 79, 91, 108, and 102 chunks). That reverses Part 1's 3/6 → 0/6 regression on the older in-process connector, though the older run used vLLM 0.33.0, so the vLLM version changed as well. One surprise: under LMCache's default BLAKE3 chunk hash, leaving <code>PYTHONHASHSEED</code> unset did not zero out hits in this test—both seeded and unseeded runs reported 27,775 external-hit tokens and a 109-chunk loaded counter after revisit (that counter first appeared on revisit, so its measured delta is unknown).</p>
+<figure><img src="assets/table1_correctness_transport.png" alt="Correctness and transfer checks" loading="lazy" decoding="async"><figcaption>Transfer rates come from vLLM's accumulated CUDA-event timings. The H2D counter first appeared on revisit; its initial value and measured delta are unknown. The 16-token gate used batch invariance; six LongBench questions are a small consistency probe.</figcaption></figure>
+<h2 id="section-2">The 5-minute control that saved me from a wrong conclusion</h2>
+<p>With #61054 running in its default CUDA Graph configuration, the <code>Nsight Systems</code> trace looked like a clean architectural story. Reloading 2.36 GB of evicted FP8 KV cache took 45.19 ms (with a 5.26 ms host <code>cuMemcpyBatchAsync</code> call), overlapped GPU graph activity for 23.67 ms (and 2.63 ms of individually traced kernel intervals), and completed a 32K revisit in 0.338 s—12.3× faster than the 4.164 s GPU-only recompute run, while keeping background decoder event gaps at 17.71 ms p99 versus 415.49 ms during recompute.</p>
+<p>It would have been easy to write the headline right there: "CUDA Graphs unlock H2D/compute overlap."</p>
+<p>Instead, I spent five minutes on one same-build control: flip <code>--enforce-eager</code> back on and capture the trace again. Even with CUDA Graphs completely disabled, the 43.30 ms H2D copy (5.32 ms host call) still overlapped 25.33 ms of individually traced GPU kernels, finishing the 32K revisit in 0.353 s with 18.47 ms p99 and 28.38 ms max background event gaps.</p>
+<p>Overlap on this build did not require CUDA Graphs. Checking that saved me from attributing an engine or driver behavior to the wrong feature—though, as detailed in the capture notes below, <code>--enforce-eager</code> also changes compilation and warmup, and the two timing modes are measured at different trace granularities.</p>
+<figure><img src="assets/fig5_eager_cuda_graph_overlap.png" alt="Eager and CUDA Graph overlap comparison" loading="lazy" decoding="async"></figure>
+<figure><img src="assets/table2_reload_vs_recompute.png" alt="Reload versus recompute trace measurements" loading="lazy" decoding="async"><figcaption>One capture per path; GPU-only recompute disabled prefix caching. CUDA Graph had one two-token coalesced event, so event gaps are not always individual inter-token latencies. Graph activity intervals may include idle gaps; they are distinct from individually traced kernel intervals. Eager also changes compilation and warmup. Revisit outputs differed from their initial outputs in these timing captures.</figcaption></figure>
+<h2 id="section-3">Where offloading actually beats GPU-only</h2>
+<p>To see when offloading pays off under realistic multi-agent pressure, I ran a fixed 6-turn agent replay at N = 2, 4, 6, and 8 concurrent agents (two runs per arm, alternating GPU-only and Pinned Native with a 24 GiB CPU pool). Each agent grows from 32,000 to 35,840 prompt tokens across six turns, generates 256 tokens per turn, and waits 1 second between turns to simulate tool execution (250 ms startup stagger, batch invariance off for timing).</p>
+<p>A quick piece of capacity arithmetic explains the entire curve before looking at the numbers. At 5.25 GiB, the FP8 GPU KV pool holds 76,416 tokens. Two sixth-turn agents (~70K tokens with shared prefix) fit inside VRAM. Four agents (128K+ tokens on turn 1 alone) blow past VRAM immediately.</p>
+<ul>
+<li>At N = 2 (fits in VRAM): Dead tie. GPU-only finished in 35.06 s (87.6 tok/s) versus 35.34 s (86.9 tok/s) for Pinned Native, with zero external-hit tokens. When the working set fits on the GPU, CPU offloading has nothing to contribute.</li>
+<li>At N = 4, 6, and 8 (oversubscribed): GPU-only hits a recompute wall. Mean prefill jumps from 0.87 s to 4.58–4.59 s per request, queueing balloons from 9.86 s at N = 4 to 31.26 s at N = 8, and output throughput hits a ceiling at 43.5 tok/s (141.2 s / 211.8 s / 282.4 s). Pinned Native reloads evicted blocks from the 24 GiB CPU pool instead of recomputing them (631,040 to 1,262,080 external-hit tokens), holding mean prefill at 0.86–0.88 s and sustaining ~99–100 tok/s (61.5 s / 92.4 s / 124.1 s)—a steady ~2.3× throughput gain and a 56% wall-time reduction at N = 8.</li>
+</ul>
+<p>One unexpected detail showed up in the phase breakdown: at N = 8, even average decode time dropped from 7.13 s on GPU-only to 4.19 s on Pinned Native. Skipping repeated 32K prefill chunks may reduce interference on active decoders, though this replay did not isolate the cause of the decode-time change.</p>
+<p>Two honest caveats belong right next to that 2.3× headline: N = 3 was not tested, and with batch invariance turned off during the timed sweeps, only 30 of 48 N = 8 requests matched token-for-token between GPU-only and Native in each pair. Throughput numbers never substitute for task-level quality gates.</p>
+<figure><img src="assets/fig6_agent_concurrency_crossover.png" alt="Throughput crossover by concurrent agent count" loading="lazy" decoding="async"></figure>
+<figure><img src="assets/table3_agent_latency_breakdown.png" alt="Agent latency phase breakdown" loading="lazy" decoding="async"><figcaption>TTFT is time to first token; p50/p95 are the means of each run's percentile. Queue, prefill and decode are per-request server phase means averaged over two runs; external-hit counts were identical across runs.</figcaption></figure>
+<h2 id="section-4">The 113 GB trap: working sets and write filtering</h2>
+<p>If 24 GiB of host RAM delivers 2.3× throughput at N = 8, what happens if you only have 10 GiB—or if you turn on vLLM's write filter (<code>store_threshold=2</code>) to cut PCIe write traffic?</p>
+<p>At N = 8, I ran a 2 × 2 capacity × admission matrix (one run per cell). At ~2.36 GB per 32K FP8 sequence (and 76,416 tokens per 5.25 GiB GPU pool), eight concurrent 32K–35.8K agents exceed what a 10 GiB host cache can hold by nearly 2×. When the host pool is smaller than the concurrent reuse working set, performance does not degrade gracefully—it falls off a cliff:</p>
+<ul>
+<li>10 GiB, threshold=0 (unrestricted writes): Wrote 113.17 GB over PCIe to CPU RAM, served 0 external-hit tokens, and finished in 283.02 s—no faster than GPU-only. By the time an agent returns from its 1-second tool wait, the other seven agents have already evicted its blocks from host memory.</li>
+<li>10 GiB, threshold=2 (write filter): Skipped 4,263 stores (93.20 GB* D2H), and still served 0 external-hit tokens (280.43 s). Requiring a chunk to be offered twice before admission cuts raw write traffic, but it cannot conjure reuse out of a pool that is smaller than the working set. (I did not test a refill-aware admission policy.)</li>
+<li>24 GiB, threshold=0: Finished in 123.17 s with 1,262,080 external-hit tokens—the fastest cell in the matrix.</li>
+<li>24 GiB, threshold=2: Slowed down 25.4% to 154.44 s, while external-hit tokens dropped 21.0% to 997,376. On a properly sized pool, the static write filter coincided with throwing away reusable first-visit blocks and stretching wall time, though this single-run matrix alone does not isolate the causal contribution of each missed block.</li>
+</ul>
+<p>This aligns with EfficientAgent's core observation: the host tier has to retain the concurrent reuse working set. Related work on cache-pressure feedback (When Cache Pressure Becomes a Trap: Metastability in Agent Serving) examines a different disaggregated serving architecture; this experiment did not test metastability.</p>
+<figure><img src="assets/fig7_cpu_cache_policy_matrix.png" alt="CPU cache capacity and write policy matrix" loading="lazy" decoding="async"><figcaption>Starred transfer counters first appeared during replay, so initial values and measured deltas are unknown; GB is decimal. <code>store_threshold=2</code> requires a chunk to be offered for storage twice before it is eligible. <code>CPU_CACHE_USAGE_PERC</code> measures slots held by active transfers, not all resident cache contents.</figcaption></figure>
+<h2 id="conclusion">What this changes for single-GPU serving</h2>
+<p>CPU KV offloading on a single GPU is neither free speed nor a guaranteed bottleneck. It is a transport problem paired with a working-set sizing problem. On a setup like mine, three checks separate a 2.3× win from silent overhead:</p>
+<ol>
+<li>Verify real pinned DMA before tuning anything else. Confirm the host-to-device path is actually pinned (via Nsight source_memory_kind or transfer rates) rather than falling back to pageable copies or crashing on untranslated pointers.</li>
+<li>Size host RAM against the concurrent agent working set, not a single conversation. If N active agents overflow the CPU pool between tool calls, unrestricted writes turn into 113 GB of wasted PCIe traffic and static write filters (<code>store_threshold=2</code>) do not save it.</li>
+<li>Separate timing runs from correctness gates. Faster replays with batch invariance off diverged on 18 of 48 requests at N = 8; always verify token equality (<code>VLLM_BATCH_INVARIANT=1</code>) and task-level accuracy before shipping a cache configuration.</li>
+</ol>
+<aside class="author-note"><h2>About the author</h2><p>I spend most of my time debugging GPU performance, memory-transfer bottlenecks, and inference serving correctness under real workloads. Outside of solo systems work, I coordinate a small technical group of systems engineers and PhD researchers (CS, physics, and biology) helping R&amp;D teams untangle heavy compute, simulation, and data-pipeline bottlenecks. Always happy to connect with engineers, founders, and researchers tackling hard compute problems.</p></aside>
+        <section class="sources" id="sources" aria-labelledby="sources-heading">
+          <h2 id="sources-heading">Sources &amp; artifacts</h2>
+          <section class="source-group"><h3>Project &amp; data</h3><div class="source-grid"><a class="source-link" href="https://github.com/peter941221/agent-kv-offload-bench" target="_blank" rel="noopener noreferrer">Project repository</a><a class="source-link" href="https://github.com/peter941221/agent-kv-offload-bench/blob/main/docs/part-2.md#reproduce-the-tools-and-figures" target="_blank" rel="noopener noreferrer">Part 2 reproduction steps</a><a class="source-link" href="https://github.com/peter941221/agent-kv-offload-bench/blob/main/README.md#reproducing-the-experiments" target="_blank" rel="noopener noreferrer">Benchmark harness reproduction (README)</a><a class="source-link" href="https://github.com/peter941221/agent-kv-offload-bench/blob/main/docs/fixed-input-comparison.md#four-clients-with-a-525-gib-gpu-cache" target="_blank" rel="noopener noreferrer">Part 1 BF16 paired runs</a><a class="source-link" href="https://github.com/peter941221/agent-kv-offload-bench/blob/main/docs/figures/trace-data.json" target="_blank" rel="noopener noreferrer">Bundled measurements and figure data</a></div></section><section class="source-group"><h3>The upstream vLLM fix</h3><div class="source-grid"><a class="source-link" href="https://github.com/vllm-project/vllm/issues/61052" target="_blank" rel="noopener noreferrer">vLLM Issue #61052</a><a class="source-link" href="https://github.com/vllm-project/vllm/pull/61054" target="_blank" rel="noopener noreferrer">vLLM PR #61054</a><a class="source-link" href="https://github.com/vllm-project/vllm/pull/61054#issuecomment-7581148514" target="_blank" rel="noopener noreferrer">RTX 5090 / WSL 2 verification comment</a></div></section><section class="source-group"><h3>vLLM documentation</h3><div class="source-grid"><a class="source-link" href="https://docs.vllm.ai/en/stable/features/kv_offloading_usage/" target="_blank" rel="noopener noreferrer">vLLM KV offloading usage guide</a><a class="source-link" href="https://docs.vllm.ai/en/v0.32.0/api/vllm/v1/kv_offload/cpu/spec/" target="_blank" rel="noopener noreferrer">vLLM CPUOffloadingSpec API</a><a class="source-link" href="https://docs.vllm.ai/en/stable/configuration/env_vars/" target="_blank" rel="noopener noreferrer">vLLM environment variables</a></div></section><section class="source-group"><h3>LMCache</h3><div class="source-grid"><a class="source-link" href="https://blog.lmcache.ai/en/2026/12/01/lmcache-v0-5-8-release/" target="_blank" rel="noopener noreferrer">LMCache v0.5.8 release</a><a class="source-link" href="https://docs.lmcache.ai/mp/deployment.html" target="_blank" rel="noopener noreferrer">LMCache MP deployment guide</a><a class="source-link" href="https://blog.lmcache.ai/en/2026/05/12/benchmarking-lmcache-for-multi-turn-agentic-workloads-on-amd-mi300x/" target="_blank" rel="noopener noreferrer">LMCache agentic benchmark</a></div></section><section class="source-group"><h3>Related research</h3><div class="source-grid"><a class="source-link" href="https://arxiv.org/abs/2609.33762" target="_blank" rel="noopener noreferrer">EfficientAgent paper</a><a class="source-link" href="https://github.com/KunmingSHAO/efficientagent_release" target="_blank" rel="noopener noreferrer">EfficientAgent official code</a><a class="source-link" href="https://arxiv.org/abs/2611.02543" target="_blank" rel="noopener noreferrer">When Cache Pressure Becomes a Trap</a></div></section><section class="source-group"><h3>Numerical consistency</h3><div class="source-grid"><a class="source-link" href="https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/" target="_blank" rel="noopener noreferrer">Defeating Nondeterminism in LLM Inference</a></div></section>
+        </section>
+      </main>
+    </div>
+    <footer class="footer">
+      <a href="https://github.com/peter941221/agent-kv-offload-bench">Source code, reproduction notes, and raw trace data</a>
+    </footer>
+  </div>
+</body>
+</html>
